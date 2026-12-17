@@ -4010,7 +4010,10 @@ where
             }
         }
         ("GET" | "HEAD", "/api/persistence/status") => {
-            let st = persistence::status(&state.runtime_cfg);
+            let cfg_clone = state.runtime_cfg.clone();
+            let st = tokio::task::spawn_blocking(move || persistence::status(&cfg_clone))
+                .await
+                .unwrap_or_else(|_| persistence::status(&state.runtime_cfg));
             let body = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
             send_response(
                 &mut socket,

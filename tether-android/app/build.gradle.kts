@@ -28,10 +28,10 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrEmpty() &&
 
 val appVersionCode = (System.getenv("TETHER_ANDROID_VERSION_CODE")
     ?: project.findProperty("tetherVersionCode")?.toString())
-    ?.toIntOrNull() ?: 152
+    ?.toIntOrNull() ?: 153
 val appVersionName = (System.getenv("TETHER_ANDROID_VERSION_NAME")
     ?: project.findProperty("tetherVersionName")?.toString())
-    ?.takeIf { it.isNotBlank() } ?: "1.5.2"
+    ?.takeIf { it.isNotBlank() } ?: "1.5.3"
 
 android {
     namespace = "com.tether.agent"

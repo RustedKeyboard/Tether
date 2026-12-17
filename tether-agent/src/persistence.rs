@@ -33,6 +33,125 @@ pub fn task_or_unit_name(client_key_id: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn user_install_target_path(client_key_id: &str) -> Result<PathBuf, String> {
+    let short = sanitize_id(client_key_id);
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("APPDATA"))
+        .map(PathBuf::from)
+        .map_err(|_| "Could not locate LOCALAPPDATA directory".to_string())?;
+    Ok(base
+        .join("Tether")
+        .join("agents")
+        .join(&short)
+        .join("tether-agent.exe"))
+}
+
+#[cfg(windows)]
+fn current_windows_user_id() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    if let Ok(out) = Command::new("whoami.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    let user = std::env::var("USERNAME").ok()?;
+    if user.trim().is_empty() {
+        return None;
+    }
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        if !domain.trim().is_empty() {
+            return Some(format!("{}\\{}", domain.trim(), user.trim()));
+        }
+    }
+    Some(user.trim().to_string())
+}
+
+#[cfg(windows)]
+const HKCU_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+fn install_hkcu_run(value_name: &str, exe_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let cmd_val = format!("\"{}\" --background", exe_path.display());
+    let out = Command::new("reg.exe")
+        .args([
+            "add",
+            HKCU_RUN_KEY,
+            "/v",
+            value_name,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &cmd_val,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to invoke reg.exe: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Err(format!(
+            "reg add HKCU\\...\\Run failed: {} {}",
+            stderr.trim(),
+            stdout.trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn uninstall_hkcu_run(value_name: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new("reg.exe")
+        .args(["delete", HKCU_RUN_KEY, "/v", value_name, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+#[cfg(windows)]
+fn is_hkcu_run_installed(value_name: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null_mut};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let subkey_w: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut data_len: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut data_len,
+        );
+        RegCloseKey(hkey);
+        rc == 0 && data_len > 0
+    }
+}
+
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn is_unix_root() -> bool {
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
@@ -53,18 +172,17 @@ fn is_unix_root() -> bool {
 }
 
 pub fn install_target_path(client_key_id: &str) -> Result<PathBuf, String> {
+    #[cfg(not(windows))]
     let short = sanitize_id(client_key_id);
     #[cfg(windows)]
     {
-        let base = std::env::var("LOCALAPPDATA")
-            .or_else(|_| std::env::var("APPDATA"))
-            .map(PathBuf::from)
-            .map_err(|_| "Could not locate LOCALAPPDATA directory".to_string())?;
-        Ok(base
-            .join("Tether")
-            .join("agents")
-            .join(&short)
-            .join("tether-agent.exe"))
+        if crate::win_service::is_elevated()
+            || crate::win_service::is_running_as_system()
+            || crate::win_service::is_running_from_program_data()
+        {
+            return Ok(crate::win_service::system_install_target_path(client_key_id));
+        }
+        user_install_target_path(client_key_id)
     }
     #[cfg(target_os = "macos")]
     {
@@ -108,9 +226,18 @@ pub fn xml_escape(input: &str) -> String {
 }
 
 #[allow(dead_code)]
-pub fn build_windows_task_xml(exe_path: &Path, description: &str) -> String {
+pub fn build_windows_task_xml(
+    exe_path: &Path,
+    description: &str,
+    user_id: Option<&str>,
+) -> String {
     let exe_str = xml_escape(&exe_path.to_string_lossy());
     let desc_str = xml_escape(description);
+    let user_xml = user_id
+        .map(|u| u.trim())
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("\n      <UserId>{}</UserId>", xml_escape(u)))
+        .unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -119,11 +246,11 @@ pub fn build_windows_task_xml(exe_path: &Path, description: &str) -> String {
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
+      <Enabled>true</Enabled>{user_xml}
     </LogonTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author">
+    <Principal id="Author">{user_xml}
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -160,7 +287,8 @@ pub fn build_windows_task_xml(exe_path: &Path, description: &str) -> String {
 </Task>
 "#,
         desc = desc_str,
-        exe = exe_str
+        exe = exe_str,
+        user_xml = user_xml
     )
 }
 
@@ -313,19 +441,33 @@ fn copy_self_to_install_path(target: &Path) -> Result<(), String> {
 }
 
 pub fn install_self(client_key_id: &str, device_name: &str) -> Result<String, String> {
-    let target = install_target_path(client_key_id)?;
-    copy_self_to_install_path(&target)?;
-    #[cfg_attr(target_os = "macos", allow(unused_variables))]
-    let desc = format!(
-        "Tether Agent ({} / {})",
-        device_name, client_key_id
-    );
-
     #[cfg(windows)]
     {
+        // When running elevated (Administrator / SYSTEM), install as a native Windows Service
+        // under LocalSystem so the agent runs at boot, on the logon/lock screen, across UAC,
+        // and for all Windows users.
+        if crate::win_service::is_elevated() {
+            let task_name = task_or_unit_name(client_key_id);
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("schtasks.exe")
+                .args(["/Delete", "/TN", &task_name, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            uninstall_hkcu_run(&task_name);
+            return crate::win_service::install_windows_service(client_key_id, device_name);
+        }
+
+        // Standard (non-elevated) user fallback: install per-user under %LOCALAPPDATA% with a
+        // current-user-scoped Scheduled Task, falling back to HKCU\...\Run if Task Scheduler
+        // is blocked by Group Policy.
+        let target = user_install_target_path(client_key_id)?;
+        copy_self_to_install_path(&target)?;
+        let desc = format!("Tether Agent ({} / {})", device_name, client_key_id);
+
         use std::os::windows::process::CommandExt;
         let task_name = task_or_unit_name(client_key_id);
-        let xml = build_windows_task_xml(&target, &desc);
+        let user_id = current_windows_user_id();
+        let xml = build_windows_task_xml(&target, &desc, user_id.as_deref());
         let xml_path = target.with_extension("task.xml");
         // Task Scheduler XML expects UTF-16LE with BOM when encoding="UTF-16".
         let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
@@ -345,25 +487,50 @@ pub fn install_self(client_key_id: &str, device_name: &str) -> Result<String, St
                 "/F",
             ])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed to execute schtasks.exe: {}", e))?;
+            .output();
         let _ = fs::remove_file(&xml_path);
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Ok(out) = output {
+            if out.status.success() {
+                return Ok(format!(
+                    "Installed per-user Windows logon task '{}' ({})",
+                    task_name,
+                    target.display()
+                ));
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if install_hkcu_run(&task_name, &target).is_ok() {
+                return Ok(format!(
+                    "Installed per-user Windows startup entry '{}' in HKCU\\...\\Run ({})",
+                    task_name,
+                    target.display()
+                ));
+            }
             return Err(format!(
-                "schtasks /Create failed: {} {}",
-                stderr.trim(),
-                stdout.trim()
+                "schtasks /Create failed ({} {}) and HKCU Run fallback failed",
+                stderr, stdout
             ));
         }
-        Ok(format!(
-            "Installed Windows logon task '{}' ({})",
+
+        install_hkcu_run(&task_name, &target)?;
+        return Ok(format!(
+            "Installed per-user Windows startup entry '{}' in HKCU\\...\\Run ({})",
             task_name,
             target.display()
-        ))
+        ));
     }
+
+    #[cfg(not(windows))]
+    let target = install_target_path(client_key_id)?;
+    #[cfg(not(windows))]
+    copy_self_to_install_path(&target)?;
+    #[cfg(not(windows))]
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let desc = format!(
+        "Tether Agent ({} / {})",
+        device_name, client_key_id
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -514,28 +681,70 @@ pub fn install_self(client_key_id: &str, device_name: &str) -> Result<String, St
     }
 }
 
+#[allow(dead_code)]
 pub fn uninstall_self(client_key_id: &str) -> Result<String, String> {
+    uninstall_self_with_options(client_key_id, None, true)
+}
+
+pub fn uninstall_self_with_options(
+    client_key_id: &str,
+    explicit_service_name: Option<&str>,
+    stop_service_now: bool,
+) -> Result<String, String> {
+    #[cfg(not(windows))]
+    let _ = (explicit_service_name, stop_service_now);
+    #[cfg(not(windows))]
     let target = install_target_path(client_key_id).ok();
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let task_name = task_or_unit_name(client_key_id);
+        let default_svc = crate::win_service::service_name(client_key_id);
+        let mut removed_parts: Vec<String> = Vec::new();
+
+        if crate::win_service::is_elevated() || crate::win_service::is_running_as_system() {
+            if let Some(svc) = explicit_service_name {
+                if !svc.is_empty() && svc != default_svc {
+                    crate::win_service::uninstall_windows_service(
+                        svc,
+                        client_key_id,
+                        stop_service_now,
+                    );
+                    removed_parts.push(format!("service '{}'", svc));
+                }
+            }
+            if crate::win_service::is_service_installed_by_name(&default_svc) || stop_service_now {
+                crate::win_service::uninstall_windows_service(
+                    &default_svc,
+                    client_key_id,
+                    stop_service_now,
+                );
+                removed_parts.push(format!("service '{}'", default_svc));
+            }
+        }
+
         let _ = Command::new("schtasks.exe")
             .args(["/Delete", "/TN", &task_name, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        if let Some(ref p) = target {
+        uninstall_hkcu_run(&task_name);
+
+        if let Ok(p) = user_install_target_path(client_key_id) {
             let current = std::env::current_exe().ok();
-            let is_self = match (current.and_then(|c| fs::canonicalize(c).ok()), fs::canonicalize(p).ok()) {
+            let is_self = match (
+                current.and_then(|c| fs::canonicalize(c).ok()),
+                fs::canonicalize(&p).ok(),
+            ) {
                 (Some(a), Some(b)) => a == b,
                 _ => false,
             };
             if !is_self {
-                let _ = fs::remove_file(p);
+                let _ = fs::remove_file(&p);
             }
         }
-        Ok(format!("Removed Windows logon task '{}'", task_name))
+        removed_parts.push(format!("task/startup '{}'", task_name));
+        Ok(format!("Removed Windows persistence ({})", removed_parts.join(", ")))
     }
 
     #[cfg(target_os = "macos")]
@@ -630,16 +839,34 @@ pub fn uninstall_self(client_key_id: &str) -> Result<String, String> {
 }
 
 pub fn is_installed(client_key_id: &str) -> bool {
+    is_installed_with_service(client_key_id, None)
+}
+
+pub fn is_installed_with_service(
+    client_key_id: &str,
+    explicit_service_name: Option<&str>,
+) -> bool {
+    #[cfg(not(windows))]
+    let _ = explicit_service_name;
     #[cfg(windows)]
     {
+        if let Some(svc) = explicit_service_name {
+            if !svc.is_empty() && crate::win_service::is_service_installed_by_name(svc) {
+                return true;
+            }
+        }
+        if crate::win_service::is_service_installed(client_key_id) {
+            return true;
+        }
         use std::os::windows::process::CommandExt;
         let task_name = task_or_unit_name(client_key_id);
-        Command::new("schtasks.exe")
+        let task_ok = Command::new("schtasks.exe")
             .args(["/Query", "/TN", &task_name])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        task_ok || is_hkcu_run_installed(&task_name)
     }
 
     #[cfg(target_os = "macos")]
@@ -784,12 +1011,22 @@ mod tests {
         let xml = build_windows_task_xml(
             Path::new(r"C:\Users\A&B\AppData\Local\Tether\tether-agent.exe"),
             "Agent <Test>",
+            Some(r"PC\User&1"),
         );
         assert!(xml.contains("A&amp;B"));
         assert!(xml.contains("Agent &lt;Test&gt;"));
+        assert!(xml.contains("<UserId>PC\\User&amp;1</UserId>"));
+        assert_eq!(xml.matches("<UserId>PC\\User&amp;1</UserId>").count(), 2);
         assert!(xml.contains("<Arguments>--background</Arguments>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<Hidden>true</Hidden>"));
+
+        let xml_no_user = build_windows_task_xml(
+            Path::new(r"C:\ProgramData\Tether\tether-agent.exe"),
+            "Agent Global",
+            None,
+        );
+        assert!(!xml_no_user.contains("<UserId>"));
 
         let unit = build_systemd_unit(Path::new("/opt/tether/tether-agent"), "Agent Linux", true);
         assert!(unit.contains("Restart=always"));

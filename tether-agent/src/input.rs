@@ -50,6 +50,8 @@ impl InputInjector {
                 }
             };
             while let Ok(event) = rx.recv() {
+                #[cfg(windows)]
+                crate::win_service::sync_thread_to_input_desktop();
                 let bounds = active_monitor_bounds
                     .lock()
                     .ok()

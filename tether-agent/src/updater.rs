@@ -182,12 +182,16 @@ pub fn verify_staged_update_bytes(
 }
 
 /// Atomically replaces the running executable (and installed persistence copy if different),
-/// then spawns the updated binary so the current process can exit cleanly.
+/// then spawns the updated binary so the current process can exit cleanly (or skips spawning
+/// when `service_worker` is true so Windows SCM restarts the updated service executable).
 pub fn apply_and_spawn_update(
     staged_tmp: &Path,
     client_key_id: &str,
     background: bool,
+    service_worker: bool,
 ) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = service_worker;
     let current = std::env::current_exe()
         .map_err(|e| format!("Failed to resolve current executable: {}", e))?;
 
@@ -241,6 +245,13 @@ pub fn apply_and_spawn_update(
                 "Failed to move updated binary into place: {}",
                 e
             ));
+        }
+
+        if service_worker {
+            // Do not spawn a standalone child; the caller exits with
+            // SERVICE_WORKER_UPDATED_EXIT_CODE so Windows SCM restarts the service
+            // cleanly with the newly swapped executable.
+            return Ok(());
         }
 
         let mut cmd = Command::new(&current);

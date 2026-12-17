@@ -8,6 +8,8 @@ mod system_ops;
 mod telemetry;
 mod terminal;
 mod updater;
+#[cfg(windows)]
+mod win_service;
 
 #[cfg(feature = "desktop")]
 use desktop::capture_primary_thumbnail_jpeg;
@@ -40,8 +42,14 @@ enum RunMode {
     Install,
     Uninstall,
     Status,
+    #[cfg(windows)]
+    Service {
+        service_name: Option<String>,
+    },
     Daemon {
         background: bool,
+        service_worker: bool,
+        service_name: Option<String>,
         cleanup_old: Option<std::path::PathBuf>,
     },
 }
@@ -51,6 +59,8 @@ fn parse_run_mode() -> Result<RunMode, String> {
     if args.is_empty() {
         return Ok(RunMode::Daemon {
             background: false,
+            service_worker: false,
+            service_name: None,
             cleanup_old: None,
         });
     }
@@ -61,9 +71,13 @@ fn parse_run_mode() -> Result<RunMode, String> {
             "--install" => return Ok(RunMode::Install),
             "--uninstall" => return Ok(RunMode::Uninstall),
             "--status" => return Ok(RunMode::Status),
+            #[cfg(windows)]
+            "--service" => return Ok(RunMode::Service { service_name: None }),
             "--background" => {
                 return Ok(RunMode::Daemon {
                     background: true,
+                    service_worker: false,
+                    service_name: None,
                     cleanup_old: None,
                 })
             }
@@ -75,9 +89,9 @@ fn parse_run_mode() -> Result<RunMode, String> {
                      Options:\n\
                        --info        Display embedded server/group/key identity without connecting\n\
                        --once        Connect, complete mTLS handshake + heartbeat once, then exit\n\
-                       --install     Install OS auto-start persistence (copies binary & registers task/service)\n\
-                       --uninstall   Remove OS auto-start persistence and installed copy\n\
-                       --status      Show whether OS auto-start persistence is installed\n\
+                       --install     Install OS auto-start persistence (Windows Service when elevated, or per-user task/service)\n\
+                       --uninstall   Remove OS auto-start persistence / Windows Service and installed copy\n\
+                       --status      Show whether OS auto-start persistence / Windows Service is installed\n\
                        --background  Run detached with no console window on Windows\n\
                        --help        Show this help message",
                     AGENT_VERSION
@@ -93,14 +107,35 @@ fn parse_run_mode() -> Result<RunMode, String> {
         }
     }
 
-    // Allow internal self-update restart combinations: `--cleanup-old <path>` + optional `--background`.
+    #[cfg(windows)]
+    if args.len() == 2 && args[0] == "--service" {
+        return Ok(RunMode::Service {
+            service_name: Some(args[1].clone()),
+        });
+    }
+
+    // Allow internal daemon/service/self-update flag combinations.
     let mut background = false;
+    let mut service_worker = false;
+    let mut service_name: Option<String> = None;
     let mut cleanup_old: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--background" => {
                 background = true;
+                i += 1;
+            }
+            "--service-worker" => {
+                service_worker = true;
+                background = true;
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with("--") {
+                        service_name = Some(next.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
                 i += 1;
             }
             "--cleanup-old" => {
@@ -120,6 +155,8 @@ fn parse_run_mode() -> Result<RunMode, String> {
     }
     Ok(RunMode::Daemon {
         background,
+        service_worker,
+        service_name,
         cleanup_old,
     })
 }
@@ -217,6 +254,9 @@ struct EnrolledIdentity {
 fn agent_state_base_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
+        if win_service::is_running_as_system() || win_service::is_running_from_program_data() {
+            return Some(win_service::system_data_base_dir());
+        }
         std::env::var("LOCALAPPDATA")
             .or_else(|_| std::env::var("APPDATA"))
             .ok()
@@ -366,11 +406,13 @@ async fn run_session(
     config: &StampedClientConfig,
     fleet_key_id: &str,
     persistence_key_id: &str,
+    active_service_name: Option<&str>,
     connect_addr: &str,
     tls_cfg: Arc<ClientConfig>,
     start_instant: Instant,
     once: bool,
     background: bool,
+    service_worker: bool,
 ) -> SessionOutcome {
     let tcp = match time::timeout(Duration::from_secs(10), TcpStream::connect(connect_addr)).await {
         Ok(Ok(s)) => s,
@@ -428,7 +470,10 @@ async fn run_session(
         arch: std::env::consts::ARCH.to_string(),
         agent_version: AGENT_VERSION.to_string(),
         desktop_codec: config.desktop_codec,
-        persistence_installed: persistence::is_installed(persistence_key_id),
+        persistence_installed: persistence::is_installed_with_service(
+            persistence_key_id,
+            active_service_name,
+        ),
         target_id: Some(detect_build_target_id().to_string()),
         machine_id: load_or_create_machine_id(),
     };
@@ -691,12 +736,25 @@ async fn run_session(
                             let res = if enabled {
                                 persistence::install_self(persistence_key_id, &config.device_name)
                             } else {
-                                persistence::uninstall_self(persistence_key_id)
+                                persistence::uninstall_self_with_options(
+                                    persistence_key_id,
+                                    active_service_name,
+                                    !service_worker,
+                                )
                             };
                             let (installed, detail) = match res {
-                                Ok(msg) => (persistence::is_installed(persistence_key_id), msg),
+                                Ok(msg) => (
+                                    persistence::is_installed_with_service(
+                                        persistence_key_id,
+                                        active_service_name,
+                                    ),
+                                    msg,
+                                ),
                                 Err(err) => (
-                                    persistence::is_installed(persistence_key_id),
+                                    persistence::is_installed_with_service(
+                                        persistence_key_id,
+                                        active_service_name,
+                                    ),
                                     format!("Error: {}", err),
                                 ),
                             };
@@ -1156,6 +1214,7 @@ async fn run_session(
                                     &staged_path,
                                     &config.client_key_id,
                                     background,
+                                    service_worker,
                                 ) {
                                     Ok(()) => {
                                         if let Ok(f) = WireFrame::control(
@@ -1278,8 +1337,7 @@ async fn send_fs_op_result(tx: &mpsc::Sender<WireFrame>, req_id: u32, res: Resul
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let mode = match parse_run_mode() {
         Ok(m) => m,
         Err(e) => {
@@ -1296,6 +1354,31 @@ async fn main() {
         }
     };
 
+    #[cfg(windows)]
+    if let RunMode::Service { service_name } = mode {
+        if let Err(e) =
+            win_service::run_windows_service(&stamped_config.client_key_id, service_name)
+        {
+            eprintln!("Windows Service error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Fatal runtime initialization error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    rt.block_on(run_agent_async(mode, stamped_config));
+}
+
+async fn run_agent_async(mode: RunMode, stamped_config: StampedClientConfig) {
     let fleet_key_id = stamped_config.client_key_id.clone();
     let persistence_key_id = stamped_config.client_key_id.clone();
     let mut config = stamped_config.clone();
@@ -1397,12 +1480,38 @@ async fn main() {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
         println!("Persistence: {}", if installed { "installed" } else { "not installed" });
+        #[cfg(windows)]
+        {
+            let svc = win_service::service_name(&persistence_key_id);
+            let svc_installed = win_service::is_service_installed_by_name(&svc);
+            println!(
+                "Win Service: {} ({})",
+                svc,
+                if svc_installed { "installed (LocalSystem)" } else { "not installed" }
+            );
+        }
         println!("Task/Unit:   {}", name);
         println!("Install Path:{}", path);
         return;
     }
 
-    let is_background = matches!(mode, RunMode::Daemon { background: true, .. });
+    let (is_background, service_worker, active_service_name, cleanup_old_present) = match &mode {
+        RunMode::Daemon {
+            background,
+            service_worker,
+            service_name,
+            cleanup_old,
+        } => (
+            *background,
+            *service_worker,
+            service_name.clone(),
+            cleanup_old.is_some(),
+        ),
+        _ => (false, false, None, false),
+    };
+    #[cfg(not(windows))]
+    let _ = cleanup_old_present;
+
     if let RunMode::Daemon {
         cleanup_old: Some(ref old_path),
         ..
@@ -1417,12 +1526,77 @@ async fn main() {
 
     if matches!(mode, RunMode::Daemon { .. })
         && config.auto_persist
-        && !persistence::is_installed(&persistence_key_id)
+        && !service_worker
+        && !persistence::is_installed_with_service(
+            &persistence_key_id,
+            active_service_name.as_deref(),
+        )
     {
+        #[cfg(windows)]
+        {
+            let is_interactive_launch = !is_background && !cleanup_old_present;
+            if win_service::is_elevated() {
+                match persistence::install_self(&persistence_key_id, &install_display_name) {
+                    Ok(msg) => {
+                        println!("Auto-installed Windows Service: {}", msg);
+                        println!("Tether Windows Service is now running in the background.");
+                        return;
+                    }
+                    Err(e) => eprintln!("Warning: auto-install Windows Service failed: {}", e),
+                }
+            } else if is_interactive_launch {
+                match win_service::prompt_uac_install_service() {
+                    Ok(true) => {
+                        println!(
+                            "Installed and started Tether Windows Service via UAC. Exiting launcher."
+                        );
+                        return;
+                    }
+                    Ok(false) => {
+                        println!(
+                            "UAC elevation declined or unavailable; installing per-user persistence instead."
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: UAC elevation prompt failed ({}); installing per-user persistence instead.",
+                            e
+                        );
+                    }
+                }
+                match persistence::install_self(&persistence_key_id, &install_display_name) {
+                    Ok(msg) => println!("Auto-installed persistence: {}", msg),
+                    Err(e) => eprintln!("Warning: auto-install persistence failed: {}", e),
+                }
+            } else {
+                match persistence::install_self(&persistence_key_id, &install_display_name) {
+                    Ok(msg) => println!("Auto-installed persistence: {}", msg),
+                    Err(e) => eprintln!("Warning: auto-install persistence failed: {}", e),
+                }
+            }
+        }
+        #[cfg(not(windows))]
         match persistence::install_self(&persistence_key_id, &install_display_name) {
             Ok(msg) => println!("Auto-installed persistence: {}", msg),
             Err(e) => eprintln!("Warning: auto-install persistence failed: {}", e),
         }
+    }
+
+    // If a Windows Service for this key is already installed and the user interactively
+    // double-clicked the Auto-Persist installer again, avoid running a duplicate competing instance.
+    #[cfg(windows)]
+    if matches!(mode, RunMode::Daemon { .. })
+        && config.auto_persist
+        && !service_worker
+        && !is_background
+        && !cleanup_old_present
+        && win_service::is_service_installed(&persistence_key_id)
+    {
+        println!(
+            "Tether Windows Service '{}' is already installed.",
+            win_service::service_name(&persistence_key_id)
+        );
+        return;
     }
 
     let mut tls_cfg = match build_tls_client_config(&config) {
@@ -1460,10 +1634,12 @@ async fn main() {
                     &config,
                     &fleet_key_id,
                     &persistence_key_id,
+                    active_service_name.as_deref(),
                     addr,
                     Arc::clone(&tls_cfg),
                     start,
                     true,
+                    false,
                     false,
                 )
                 .await
@@ -1519,15 +1695,24 @@ async fn main() {
             &config,
             &fleet_key_id,
             &persistence_key_id,
+            active_service_name.as_deref(),
             addr,
             Arc::clone(&tls_cfg),
             start,
             false,
             is_background,
+            service_worker,
         )
         .await
         {
-            SessionOutcome::CompletedOnce | SessionOutcome::UpdatedRestart => return,
+            SessionOutcome::CompletedOnce => return,
+            SessionOutcome::UpdatedRestart => {
+                #[cfg(windows)]
+                if service_worker {
+                    std::process::exit(win_service::SERVICE_WORKER_UPDATED_EXIT_CODE as i32);
+                }
+                return;
+            }
             SessionOutcome::Enrolled(enrolled) => {
                 println!(
                     "Enrolled computer as '{}' (key='{}') — reconnecting with dedicated mTLS identity...",
@@ -1556,7 +1741,11 @@ async fn main() {
                     config.client_key_id, reason
                 );
                 remove_enrolled_identity(&fleet_key_id);
-                let _ = persistence::uninstall_self(&persistence_key_id);
+                let _ = persistence::uninstall_self_with_options(
+                    &persistence_key_id,
+                    active_service_name.as_deref(),
+                    !service_worker,
+                );
                 std::process::exit(2);
             }
             SessionOutcome::Disconnected(err) => {

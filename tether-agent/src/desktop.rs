@@ -105,6 +105,8 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
 
 #[cfg(feature = "desktop")]
 pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
+    #[cfg(windows)]
+    crate::win_service::sync_thread_to_input_desktop();
     if !has_graphical_display() {
         return Err(
             "No graphical display session detected (DISPLAY/WAYLAND_DISPLAY unset)".to_string(),
@@ -236,6 +238,11 @@ fn run_capture_loop(
 
     while !stop_flag.load(Ordering::SeqCst) {
         let tick_start = Instant::now();
+        #[cfg(windows)]
+        if crate::win_service::sync_thread_to_input_desktop() {
+            prev_rgba.clear();
+            prev_dims = (0, 0);
+        }
         let snap = {
             let mut g = match params.lock() {
                 Ok(g) => g,
@@ -548,6 +555,8 @@ fn tile_changed(
 /// Capture a compact scaled-down JPEG screenshot of the primary monitor for the Devices dashboard.
 #[cfg(feature = "desktop")]
 pub fn capture_primary_thumbnail_jpeg(max_width: u32, quality: u8) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    crate::win_service::sync_thread_to_input_desktop();
     if !has_graphical_display() {
         return Err("No graphical display session".to_string());
     }
