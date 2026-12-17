@@ -35,7 +35,9 @@ pub fn is_protected_pid(pid: u32) -> bool {
 }
 
 pub fn list_processes() -> Vec<ProcessInfo> {
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
     sys.refresh_processes(ProcessesToUpdate::All, true);
     // Brief second sample improves CPU accuracy slightly without blocking noticeably.
     std::thread::sleep(std::time::Duration::from_millis(120));
@@ -70,7 +72,7 @@ pub fn kill_process(pid: u32) -> Result<String, String> {
             pid
         ));
     }
-    let mut sys = System::new();
+    let mut sys = System::new().map_err(|e| format!("Failed to initialize system info: {}", e))?;
     sys.refresh_processes(ProcessesToUpdate::All, true);
     let target = Pid::from_u32(pid);
     let proc_ref = sys

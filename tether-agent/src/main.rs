@@ -204,15 +204,168 @@ fn detect_hostname() -> String {
     "unknown-host".to_string()
 }
 
+#[derive(Clone, Debug)]
+struct EnrolledIdentity {
+    fleet_key_id: String,
+    group_id: String,
+    client_key_id: String,
+    device_name: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+}
+
+fn agent_state_base_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var("LOCALAPPDATA")
+            .or_else(|_| std::env::var("APPDATA"))
+            .ok()
+            .map(|b| std::path::PathBuf::from(b).join("Tether"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME").ok().map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("Tether")
+        })
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let is_root = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("Uid:"))
+                    .and_then(|r| r.split_whitespace().next())
+                    .map(|u| u == "0")
+            })
+            .unwrap_or(false);
+        if is_root {
+            Some(std::path::PathBuf::from("/var/lib/tether"))
+        } else {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".local/share/tether"))
+        }
+    }
+}
+
+fn set_owner_only_file_perms(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn load_or_create_machine_id() -> Option<String> {
+    let base = agent_state_base_dir()?;
+    let id_path = base.join("machine_id");
+    if let Ok(existing) = std::fs::read_to_string(&id_path) {
+        let clean = existing.trim();
+        if clean.len() >= 16 && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Some(clean.to_string());
+        }
+    }
+    let _ = std::fs::create_dir_all(&base);
+    let mut bytes = [0u8; 16];
+    let rng = ring::rand::SystemRandom::new();
+    if ring::rand::SecureRandom::fill(&rng, &mut bytes).is_err() {
+        return None;
+    }
+    let generated = hex::encode(bytes);
+    if std::fs::write(&id_path, &generated).is_ok() {
+        set_owner_only_file_perms(&id_path);
+    }
+    Some(generated)
+}
+
+fn enrolled_identity_path(fleet_key_id: &str) -> Option<std::path::PathBuf> {
+    let base = agent_state_base_dir()?;
+    let short: String = fleet_key_id
+        .strip_prefix("key_")
+        .unwrap_or(fleet_key_id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if short.is_empty() {
+        return None;
+    }
+    Some(base.join("identities").join(format!("{}.json", short)))
+}
+
+fn load_enrolled_identity(fleet_key_id: &str, group_id: &str) -> Option<EnrolledIdentity> {
+    let path = enrolled_identity_path(fleet_key_id)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let stored_fleet = val.get("fleet_key_id")?.as_str()?;
+    let stored_group = val.get("group_id")?.as_str()?;
+    if stored_fleet != fleet_key_id || stored_group != group_id {
+        return None;
+    }
+    Some(EnrolledIdentity {
+        fleet_key_id: stored_fleet.to_string(),
+        group_id: stored_group.to_string(),
+        client_key_id: val.get("client_key_id")?.as_str()?.to_string(),
+        device_name: val.get("device_name")?.as_str()?.to_string(),
+        client_cert_pem: val.get("client_cert_pem")?.as_str()?.to_string(),
+        client_key_pem: val.get("client_key_pem")?.as_str()?.to_string(),
+    })
+}
+
+fn save_enrolled_identity(id: &EnrolledIdentity) -> Result<(), String> {
+    let path = enrolled_identity_path(&id.fleet_key_id)
+        .ok_or_else(|| "Could not determine local identity storage directory".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create identity directory: {}", e))?;
+    }
+    let payload = serde_json::json!({
+        "fleet_key_id": id.fleet_key_id,
+        "group_id": id.group_id,
+        "client_key_id": id.client_key_id,
+        "device_name": id.device_name,
+        "client_cert_pem": id.client_cert_pem,
+        "client_key_pem": id.client_key_pem,
+    })
+    .to_string();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, payload.as_bytes())
+        .map_err(|e| format!("Failed to write enrolled identity: {}", e))?;
+    set_owner_only_file_perms(&tmp);
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("Failed to finalize enrolled identity: {}", e))?;
+    set_owner_only_file_perms(&path);
+    Ok(())
+}
+
+fn remove_enrolled_identity(fleet_key_id: &str) {
+    if let Some(path) = enrolled_identity_path(fleet_key_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 enum SessionOutcome {
     CompletedOnce,
+    Enrolled(EnrolledIdentity),
     Revoked(String),
     UpdatedRestart,
     Disconnected(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     config: &StampedClientConfig,
+    fleet_key_id: &str,
+    persistence_key_id: &str,
     connect_addr: &str,
     tls_cfg: Arc<ClientConfig>,
     start_instant: Instant,
@@ -275,8 +428,9 @@ async fn run_session(
         arch: std::env::consts::ARCH.to_string(),
         agent_version: AGENT_VERSION.to_string(),
         desktop_codec: config.desktop_codec,
-        persistence_installed: persistence::is_installed(&config.client_key_id),
+        persistence_installed: persistence::is_installed(persistence_key_id),
         target_id: Some(detect_build_target_id().to_string()),
+        machine_id: load_or_create_machine_id(),
     };
     let hello_frame = match WireFrame::control(&hello) {
         Ok(f) => f,
@@ -314,6 +468,21 @@ async fn run_session(
                                 thumbnail_interval_secs.clamp(2, 300)
                             },
                         )
+                    }
+                    Ok(ServerMessage::EnrollIdentity {
+                        client_key_id,
+                        device_name,
+                        client_cert_pem,
+                        client_key_pem,
+                    }) => {
+                        return SessionOutcome::Enrolled(EnrolledIdentity {
+                            fleet_key_id: fleet_key_id.to_string(),
+                            group_id: config.group_id.clone(),
+                            client_key_id,
+                            device_name,
+                            client_cert_pem,
+                            client_key_pem,
+                        });
                     }
                     Ok(ServerMessage::Revoked { reason }) => {
                         return SessionOutcome::Revoked(reason);
@@ -520,14 +689,14 @@ async fn run_session(
                         }
                         ServerMessage::SetPersistence { enabled } => {
                             let res = if enabled {
-                                persistence::install_self(&config.client_key_id, &config.device_name)
+                                persistence::install_self(persistence_key_id, &config.device_name)
                             } else {
-                                persistence::uninstall_self(&config.client_key_id)
+                                persistence::uninstall_self(persistence_key_id)
                             };
                             let (installed, detail) = match res {
-                                Ok(msg) => (persistence::is_installed(&config.client_key_id), msg),
+                                Ok(msg) => (persistence::is_installed(persistence_key_id), msg),
                                 Err(err) => (
-                                    persistence::is_installed(&config.client_key_id),
+                                    persistence::is_installed(persistence_key_id),
                                     format!("Error: {}", err),
                                 ),
                             };
@@ -961,6 +1130,7 @@ async fn run_session(
                                 let _ = high_tx.send(f).await;
                             }
                         }
+                        ServerMessage::EnrollIdentity { .. } => {}
                     }
                 }
                 FrameType::UpdateChunk => {
@@ -1118,13 +1288,29 @@ async fn main() {
         }
     };
 
-    let config = match load_self_config() {
+    let stamped_config = match load_self_config() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Fatal: {}", e);
             std::process::exit(1);
         }
     };
+
+    let fleet_key_id = stamped_config.client_key_id.clone();
+    let persistence_key_id = stamped_config.client_key_id.clone();
+    let mut config = stamped_config.clone();
+    let mut enrolled_locally = false;
+    if stamped_config.use_hostname {
+        if let Some(enrolled) =
+            load_enrolled_identity(&stamped_config.client_key_id, &stamped_config.group_id)
+        {
+            config.client_key_id = enrolled.client_key_id;
+            config.device_name = enrolled.device_name;
+            config.client_cert_pem = enrolled.client_cert_pem;
+            config.client_key_pem = enrolled.client_key_pem;
+            enrolled_locally = true;
+        }
+    }
 
     let ca_fingerprint = pem_to_single_cert_der(&config.ca_cert_pem)
         .map(|d| sha256_hex(d.as_ref()))
@@ -1133,9 +1319,25 @@ async fn main() {
         .map(|d| sha256_hex(d.as_ref()))
         .unwrap_or_else(|_| "invalid".to_string());
 
+    let install_display_name = if stamped_config.use_hostname && !enrolled_locally {
+        detect_hostname()
+    } else {
+        config.device_name.clone()
+    };
+
     if matches!(mode, RunMode::Info) {
-        println!("Tether Agent Agent v{}", AGENT_VERSION);
+        println!("Tether Agent v{}", AGENT_VERSION);
         println!("  Device Name:       {}", config.device_name);
+        if stamped_config.use_hostname {
+            println!(
+                "  Enrollment Mode:   Fleet Installer (Auto-Hostname; {})",
+                if enrolled_locally {
+                    "enrolled on this machine"
+                } else {
+                    "will enroll using computer name on first connect"
+                }
+            );
+        }
         println!("  Key Label:         {}", config.label);
         println!("  Client Key ID:     {}", config.client_key_id);
         println!("  Key Group:         {} ({})", config.group_name, config.group_id);
@@ -1143,7 +1345,7 @@ async fn main() {
         println!("  Auto-Persist:      {}", config.auto_persist);
         println!(
             "  Persistence State: {}",
-            if persistence::is_installed(&config.client_key_id) {
+            if persistence::is_installed(&persistence_key_id) {
                 "installed"
             } else {
                 "not installed"
@@ -1160,7 +1362,7 @@ async fn main() {
     }
 
     if matches!(mode, RunMode::Install) {
-        match persistence::install_self(&config.client_key_id, &config.device_name) {
+        match persistence::install_self(&persistence_key_id, &install_display_name) {
             Ok(msg) => {
                 println!("{}", msg);
                 return;
@@ -1173,7 +1375,10 @@ async fn main() {
     }
 
     if matches!(mode, RunMode::Uninstall) {
-        match persistence::uninstall_self(&config.client_key_id) {
+        if stamped_config.use_hostname {
+            remove_enrolled_identity(&fleet_key_id);
+        }
+        match persistence::uninstall_self(&persistence_key_id) {
             Ok(msg) => {
                 println!("{}", msg);
                 return;
@@ -1186,9 +1391,9 @@ async fn main() {
     }
 
     if matches!(mode, RunMode::Status) {
-        let installed = persistence::is_installed(&config.client_key_id);
-        let name = persistence::task_or_unit_name(&config.client_key_id);
-        let path = persistence::install_target_path(&config.client_key_id)
+        let installed = persistence::is_installed(&persistence_key_id);
+        let name = persistence::task_or_unit_name(&persistence_key_id);
+        let path = persistence::install_target_path(&persistence_key_id)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
         println!("Persistence: {}", if installed { "installed" } else { "not installed" });
@@ -1212,15 +1417,15 @@ async fn main() {
 
     if matches!(mode, RunMode::Daemon { .. })
         && config.auto_persist
-        && !persistence::is_installed(&config.client_key_id)
+        && !persistence::is_installed(&persistence_key_id)
     {
-        match persistence::install_self(&config.client_key_id, &config.device_name) {
+        match persistence::install_self(&persistence_key_id, &install_display_name) {
             Ok(msg) => println!("Auto-installed persistence: {}", msg),
             Err(e) => eprintln!("Warning: auto-install persistence failed: {}", e),
         }
     }
 
-    let tls_cfg = match build_tls_client_config(&config) {
+    let mut tls_cfg = match build_tls_client_config(&config) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Fatal TLS configuration error: {}", e);
@@ -1250,18 +1455,54 @@ async fn main() {
     if matches!(mode, RunMode::Once) {
         let mut last_err = String::new();
         for addr in &endpoints {
-            match run_session(&config, addr, Arc::clone(&tls_cfg), start, true, false).await {
-                SessionOutcome::CompletedOnce => {
-                    println!("Single mTLS session and heartbeat succeeded via {}.", addr);
-                    return;
-                }
-                SessionOutcome::UpdatedRestart => return,
-                SessionOutcome::Revoked(reason) => {
-                    eprintln!("Client key revoked by server: {}", reason);
-                    std::process::exit(2);
-                }
-                SessionOutcome::Disconnected(err) => {
-                    last_err = err;
+            for _attempt in 0..2 {
+                match run_session(
+                    &config,
+                    &fleet_key_id,
+                    &persistence_key_id,
+                    addr,
+                    Arc::clone(&tls_cfg),
+                    start,
+                    true,
+                    false,
+                )
+                .await
+                {
+                    SessionOutcome::CompletedOnce => {
+                        println!("Single mTLS session and heartbeat succeeded via {}.", addr);
+                        return;
+                    }
+                    SessionOutcome::Enrolled(enrolled) => {
+                        println!(
+                            "Enrolled computer as '{}' (key='{}') — reconnecting with dedicated mTLS identity...",
+                            enrolled.device_name, enrolled.client_key_id
+                        );
+                        if let Err(e) = save_enrolled_identity(&enrolled) {
+                            eprintln!("Warning: could not persist enrolled identity locally: {}", e);
+                        }
+                        config.client_key_id = enrolled.client_key_id;
+                        config.device_name = enrolled.device_name;
+                        config.client_cert_pem = enrolled.client_cert_pem;
+                        config.client_key_pem = enrolled.client_key_pem;
+                        tls_cfg = match build_tls_client_config(&config) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("Fatal TLS error after enrollment: {}", e);
+                                std::process::exit(1);
+                            }
+                        };
+                        continue;
+                    }
+                    SessionOutcome::UpdatedRestart => return,
+                    SessionOutcome::Revoked(reason) => {
+                        eprintln!("Client key revoked by server: {}", reason);
+                        remove_enrolled_identity(&fleet_key_id);
+                        std::process::exit(2);
+                    }
+                    SessionOutcome::Disconnected(err) => {
+                        last_err = err;
+                        break;
+                    }
                 }
             }
         }
@@ -1274,14 +1515,48 @@ async fn main() {
     loop {
         let session_started = Instant::now();
         let addr = &endpoints[ep_idx % endpoints.len()];
-        match run_session(&config, addr, Arc::clone(&tls_cfg), start, false, is_background).await {
+        match run_session(
+            &config,
+            &fleet_key_id,
+            &persistence_key_id,
+            addr,
+            Arc::clone(&tls_cfg),
+            start,
+            false,
+            is_background,
+        )
+        .await
+        {
             SessionOutcome::CompletedOnce | SessionOutcome::UpdatedRestart => return,
+            SessionOutcome::Enrolled(enrolled) => {
+                println!(
+                    "Enrolled computer as '{}' (key='{}') — reconnecting with dedicated mTLS identity...",
+                    enrolled.device_name, enrolled.client_key_id
+                );
+                if let Err(e) = save_enrolled_identity(&enrolled) {
+                    eprintln!("Warning: could not persist enrolled identity locally: {}", e);
+                }
+                config.client_key_id = enrolled.client_key_id;
+                config.device_name = enrolled.device_name;
+                config.client_cert_pem = enrolled.client_cert_pem;
+                config.client_key_pem = enrolled.client_key_pem;
+                tls_cfg = match build_tls_client_config(&config) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("Fatal TLS error after enrollment: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                backoff_secs = 2;
+                continue;
+            }
             SessionOutcome::Revoked(reason) => {
                 eprintln!(
                     "Client key '{}' was revoked by server: {}. Cleaning up persistence and stopping agent.",
                     config.client_key_id, reason
                 );
-                let _ = persistence::uninstall_self(&config.client_key_id);
+                remove_enrolled_identity(&fleet_key_id);
+                let _ = persistence::uninstall_self(&persistence_key_id);
                 std::process::exit(2);
             }
             SessionOutcome::Disconnected(err) => {

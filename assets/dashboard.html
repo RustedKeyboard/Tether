@@ -81,7 +81,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .target-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:16px;font-size:12px;cursor:pointer}
 .job-target-box{margin-top:8px;padding:10px 12px;background:var(--surface);border:1px solid var(--border);border-radius:8px}
 .job-out{background:var(--input-bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-family:Consolas,monospace;font-size:12px;white-space:pre-wrap;max-height:180px;overflow-y:auto;margin-top:6px;color:var(--text)}
-.badge-warn{background:#92400e;color:#fef3c7}
+.fleet-options-box{margin:8px 0 12px;padding:12px 14px;background:var(--surface);border:1px solid var(--accent);border-radius:10px}
+.fleet-warn-banner{margin-top:8px;padding:8px 11px;background:rgba(146,64,14,0.28);border:1px solid #d97706;border-radius:8px;color:#fde68a;font-size:12px;line-height:1.45}
 .filter-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;padding:12px 14px;background:var(--card);border:1px solid var(--border);border-radius:10px}
 .filter-bar .input{flex:1;min-width:200px;padding:8px 11px;font-size:13px}
 .filter-bar .select{padding:8px 10px;font-size:13px}
@@ -97,6 +98,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .badge{display:inline-block;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#065f46;color:#d1fae5}
 .badge-offline{background:#334155;color:#cbd5e1}
 .badge-revoked{background:#7f1d1d;color:#fecaca}
+.badge-warn{background:#92400e;color:#fef3c7}
 .badge-group{background:#1d4ed8;color:#dbeafe}
 .badge-perm{background:var(--border);color:var(--accent);margin-right:4px;font-size:11px}
 .badge-refresh{background:var(--input-bg);color:var(--muted);border:1px solid var(--border);font-size:12px;padding:4px 10px;border-radius:12px}
@@ -497,6 +499,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                     <div class="field">
                         <label for="client-device-input">Device Name</label>
                         <input id="client-device-input" class="input" type="text" placeholder="e.g. Workstation-01">
+                        <label class="checkbox-row" style="margin-top:6px;padding:2px 0;font-size:12px;color:var(--muted)">
+                            <input type="checkbox" id="client-use-hostname" onchange="onUseHostnameToggle()">
+                            Use computer name (one reusable installer for multiple PCs — auto-enrolls each PC by hostname)
+                        </label>
                     </div>
                     <div class="field">
                         <label for="client-label-input">Key Label (optional)</label>
@@ -518,6 +524,30 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                             <option value="jpeg_tiles">Dirty-Tile JPEG (Universal)</option>
                             <option value="h264">H.264 Video (WebCodecs, Low Bandwidth)</option>
                         </select>
+                    </div>
+                </div>
+                <div id="fleet-enroll-options" class="fleet-options-box" style="display:none">
+                    <div class="form-grid" style="margin-bottom:6px">
+                        <div class="field">
+                            <label for="client-enroll-ttl">Fleet Enrollment Expiration (TTL)</label>
+                            <select id="client-enroll-ttl" class="select" onchange="onFleetTtlChange()">
+                                <option value="1">1 hour</option>
+                                <option value="24" selected>24 hours (Recommended)</option>
+                                <option value="168">7 days</option>
+                                <option value="720">30 days</option>
+                                <option value="0">Never (manual revoke)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="client-max-enrollments">Max Enrollments (optional)</label>
+                            <input id="client-max-enrollments" class="input" type="number" min="1" max="100000" step="1" placeholder="Unlimited (leave blank)">
+                        </div>
+                    </div>
+                    <div id="fleet-ttl-never-warn" class="fleet-warn-banner" style="display:none;margin-top:0;margin-bottom:8px">
+                        <strong>Heads up:</strong> Choosing <strong>Never (manual revoke)</strong> keeps this installer valid indefinitely until you manually revoke it. Remember to revoke it once your rollout completes.
+                    </div>
+                    <div class="muted" style="font-size:12px">
+                        Each computer running this installer automatically receives its own unique mTLS certificate. Revoking or letting this enrollment key expire blocks new enrollments, but <strong>never disconnects already-enrolled computers</strong>.
                     </div>
                 </div>
                 <label class="checkbox-row" style="margin:6px 0 14px">
@@ -550,7 +580,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                         <button id="update-all-agents-btn" class="btn btn-secondary" style="padding:7px 12px;font-size:13px" onclick="updateAllAgents(false)">Update All Outdated Agents</button>
                     </div>
                 </div>
-                <p class="muted">Revoking or deleting a client key immediately severs its active mTLS connection and permanently blocks reconnects. Online agents can also be upgraded in-place over mTLS.</p>
+                <p class="muted">Revoking or deleting a computer's key immediately severs its active mTLS connection and permanently blocks reconnects. Revoking or expiring a <strong>Fleet Installer</strong> key stops new computers from enrolling, but <strong>never disconnects already-enrolled computers</strong>. Online agents can also be upgraded in-place over mTLS.</p>
                 <ul id="client-keys-list" class="stack-list"></ul>
             </div>
 
@@ -2073,11 +2103,54 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
         }
     }
 
+    function onFleetTtlChange() {
+        const sel = document.getElementById('client-enroll-ttl');
+        const warn = document.getElementById('fleet-ttl-never-warn');
+        if (!sel || !warn) return;
+        warn.style.display = sel.value === '0' ? 'block' : 'none';
+    }
+
+    function onUseHostnameToggle() {
+        const cb = document.getElementById('client-use-hostname');
+        const input = document.getElementById('client-device-input');
+        const fleetOpts = document.getElementById('fleet-enroll-options');
+        if (!cb || !input) return;
+        const checked = cb.checked;
+        input.disabled = checked;
+        if (fleetOpts) {
+            fleetOpts.style.display = checked ? 'block' : 'none';
+        }
+        if (checked) {
+            input.dataset.prevValue = input.value;
+            input.value = '';
+            input.placeholder = 'Auto-detected from each computer\'s hostname';
+            onFleetTtlChange();
+        } else {
+            input.placeholder = 'e.g. Workstation-01';
+            if (input.dataset.prevValue) {
+                input.value = input.dataset.prevValue;
+            }
+        }
+    }
+
+    function formatRemainingDuration(totalSecs) {
+        const secs = Math.max(0, Math.floor(totalSecs));
+        if (secs < 60) return '<1m';
+        const days = Math.floor(secs / 86400);
+        const hours = Math.floor((secs % 86400) / 3600);
+        const mins = Math.floor((secs % 3600) / 60);
+        if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+        if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+        return `${mins}m`;
+    }
+
     async function generateClientExe() {
         const groupId = document.getElementById('client-group-select').value;
         const targetEl = document.getElementById('client-target-select');
         const target = targetEl ? targetEl.value : '';
-        const deviceName = document.getElementById('client-device-input').value.trim();
+        const useHostnameEl = document.getElementById('client-use-hostname');
+        const useHostname = Boolean(useHostnameEl && useHostnameEl.checked);
+        const deviceName = useHostname ? '' : document.getElementById('client-device-input').value.trim();
         const label = document.getElementById('client-label-input').value.trim();
         const serverAddr = document.getElementById('client-server-addr').value.trim();
         const fallbackEl = document.getElementById('client-fallback-addr');
@@ -2085,15 +2158,33 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
         const desktopCodec = document.getElementById('client-codec-select').value || 'auto';
         const autoPersistEl = document.getElementById('client-auto-persist');
         const autoPersist = Boolean(autoPersistEl && autoPersistEl.checked);
+        const ttlEl = document.getElementById('client-enroll-ttl');
+        const maxEnrollEl = document.getElementById('client-max-enrollments');
         const btn = document.getElementById('generate-client-btn');
 
         if (!groupId) {
             showToast('client-gen-toast', false, 'Create and select a Key Group first.');
             return;
         }
-        if (!deviceName) {
-            showToast('client-gen-toast', false, 'Please enter a Device Name.');
+        if (!useHostname && !deviceName) {
+            showToast('client-gen-toast', false, 'Please enter a Device Name or check "Use computer name".');
             return;
+        }
+
+        let enrollmentTtlHours = null;
+        let maxEnrollments = null;
+        if (useHostname) {
+            const rawTtl = ttlEl ? parseInt(ttlEl.value, 10) : 24;
+            enrollmentTtlHours = Number.isFinite(rawTtl) && rawTtl >= 0 ? rawTtl : 24;
+            const rawMax = maxEnrollEl ? maxEnrollEl.value.trim() : '';
+            if (rawMax !== '') {
+                const parsedMax = parseInt(rawMax, 10);
+                if (!Number.isFinite(parsedMax) || parsedMax < 1 || parsedMax > 100000) {
+                    showToast('client-gen-toast', false, 'Max Enrollments must be a whole number between 1 and 100000 (or leave blank for unlimited).');
+                    return;
+                }
+                maxEnrollments = parsedMax;
+            }
         }
 
         btn.disabled = true;
@@ -2102,11 +2193,16 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
             const payload = {
                 group_id: groupId,
                 device_name: deviceName,
+                use_hostname: useHostname,
                 label,
                 server_addr: serverAddr,
                 desktop_codec: desktopCodec,
                 auto_persist: autoPersist
             };
+            if (useHostname) {
+                payload.enrollment_ttl_hours = enrollmentTtlHours;
+                if (maxEnrollments !== null) payload.max_enrollments = maxEnrollments;
+            }
             if (fallbackAddr) payload.fallback_server_addr = fallbackAddr;
             if (target) payload.target = target;
 
@@ -2241,18 +2337,69 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
             const resp = await fetch('/api/keys/clients');
             const data = await resp.json();
             currentServerVersion = data.server_version || currentServerVersion;
+            const serverNow = Number(data.server_now_epoch) || Math.floor(Date.now() / 1000);
             const clients = data.clients || [];
             if (clients.length === 0) {
                 list.innerHTML = '<li class="stack-item"><div class="muted">No client executables have been generated yet.</div></li>';
                 return;
             }
             list.innerHTML = clients.map(c => {
+                const isFleet = Boolean(c.is_enrollment_key);
+                const expEpoch = c.enrollment_expires_at || null;
+                const isExpired = isFleet && expEpoch !== null && serverNow >= expEpoch;
+                const enrolledCount = Number(c.enrolled_count || 0);
+                const maxEnrolls = c.max_enrollments || null;
+                const capReached = isFleet && maxEnrolls !== null && enrolledCount >= maxEnrolls;
+                const activeOver7d = isFleet && !c.revoked && !isExpired && c.created_at && (serverNow - c.created_at) > (7 * 86400);
+                const noExpiryActive = isFleet && !c.revoked && !isExpired && expEpoch === null;
+
                 let statusBadge = '<span class="badge badge-offline">Offline</span>';
                 if (c.revoked) {
-                    statusBadge = '<span class="badge badge-revoked">Revoked</span>';
+                    statusBadge = isFleet
+                        ? '<span class="badge badge-revoked">Revoked</span> <span class="badge badge-offline">Fleet Installer</span>'
+                        : '<span class="badge badge-revoked">Revoked</span>';
+                } else if (isExpired) {
+                    statusBadge = '<span class="badge badge-revoked">Expired</span> <span class="badge badge-offline">Fleet Installer</span>';
+                } else if (isFleet) {
+                    statusBadge = '<span class="badge badge-perm">Fleet Installer (Auto-Hostname)</span>';
                 } else if (c.online) {
                     statusBadge = '<span class="badge">Online</span>';
                 }
+
+                let fleetBadges = '';
+                if (isFleet) {
+                    const countText = maxEnrolls !== null
+                        ? `${enrolledCount}/${maxEnrolls} enrolled${capReached ? ' — Cap Reached' : ''}`
+                        : `${enrolledCount} enrolled`;
+                    const countClass = capReached ? 'badge-warn' : 'badge-group';
+                    fleetBadges += ` <span class="badge ${countClass}">${escapeHtml(countText)}</span>`;
+                    if (!c.revoked && !isExpired) {
+                        if (expEpoch !== null) {
+                            const rem = formatRemainingDuration(expEpoch - serverNow);
+                            fleetBadges += ` <span class="badge">Expires in ${escapeHtml(rem)}</span>`;
+                        } else {
+                            fleetBadges += ' <span class="badge badge-warn">No Expiry</span>';
+                        }
+                    }
+                }
+
+                let fleetWarningHtml = '';
+                if (isFleet) {
+                    if (noExpiryActive || activeOver7d) {
+                        const why = (noExpiryActive && activeOver7d)
+                            ? 'This fleet enrollment key has no expiration and has been active for over 7 days.'
+                            : (noExpiryActive
+                                ? 'This fleet enrollment key has no expiration set.'
+                                : 'This fleet enrollment key has been active for over 7 days.');
+                        fleetWarningHtml = `<div class="fleet-warn-banner"><strong>Security warning:</strong> ${escapeHtml(why)} Revoke it once your rollout finishes so leaked installers cannot add unauthorized computers. Revoking or expiring this enrollment key <strong>never disconnects already-enrolled computers</strong>.</div>`;
+                    } else if (!c.revoked && !isExpired) {
+                        fleetWarningHtml = `<div class="muted" style="margin-top:4px;font-size:12px">Revoking or letting this enrollment key expire stops new enrollments but never disconnects already-enrolled computers.</div>`;
+                    }
+                }
+
+                const autoBadge = c.enrolled_via_key_id
+                    ? '<span class="badge badge-perm">Auto-Enrolled</span>'
+                    : '';
                 const persistBadge = c.online && !c.revoked
                     ? (c.persistence_installed
                         ? '<span class="badge">Persistent</span>'
@@ -2276,11 +2423,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                     : '';
                 return `
                     <li class="stack-item">
-                        <div>
+                        <div style="flex:1;min-width:min(260px,100%)">
                             <div>
                                 <strong>${escapeHtml(c.device_name)}</strong>
                                 <span class="muted">(${escapeHtml(c.label)})</span>
                                 ${statusBadge}
+                                ${fleetBadges}
+                                ${autoBadge}
                                 ${persistBadge}
                                 ${verBadge}
                                 <span class="badge badge-group">${escapeHtml(c.group_name)}</span>
@@ -2291,8 +2440,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                                 ${c.fallback_server_addr ? ' | Fallback: ' + escapeHtml(c.fallback_server_addr) : ''}
                                 ${c.last_hostname ? ' | Host: ' + escapeHtml(c.last_hostname) : ''}
                                 ${c.last_os ? ' (' + escapeHtml(c.last_os) + ')' : ''}
+                                ${isFleet && expEpoch !== null ? ' | Expires: ' + escapeHtml(formatEpoch(expEpoch)) : ''}
                                 | Last Seen: ${escapeHtml(formatEpoch(c.last_seen_epoch))}
                             </div>
+                            ${fleetWarningHtml}
                             ${updateNote}
                         </div>
                         <div class="row">

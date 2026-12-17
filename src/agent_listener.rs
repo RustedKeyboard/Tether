@@ -913,7 +913,7 @@ pub async fn handle_agent_accepted_client_hello(
         _ => return,
     };
 
-    let (hostname, os, agent_version, reported_codec, persistence_installed, target_id) =
+    let (hostname, os, agent_version, reported_codec, persistence_installed, target_id, machine_id) =
         match serde_json::from_slice::<ClientMessage>(&hello_frame.payload) {
             Ok(ClientMessage::Hello {
                 hostname,
@@ -922,6 +922,7 @@ pub async fn handle_agent_accepted_client_hello(
                 desktop_codec,
                 persistence_installed,
                 target_id,
+                machine_id,
                 ..
             }) => (
                 hostname,
@@ -930,9 +931,67 @@ pub async fn handle_agent_accepted_client_hello(
                 desktop_codec,
                 persistence_installed,
                 target_id,
+                machine_id,
             ),
             _ => return,
         };
+
+    // Reusable "Use Computer Name" fleet enrollment key: mint a unique per-machine mTLS
+    // certificate named after the computer's hostname and send it over this encrypted mTLS tunnel.
+    if key_record.is_enrollment_key {
+        let enrolled = match pki.write() {
+            Ok(mut guard) => {
+                let res = guard.enroll_device_from_fleet_key(&key_record.id, &hostname, machine_id);
+                if res.is_ok() {
+                    guard.record_client_activity(
+                        &key_record.id,
+                        Some(&hostname),
+                        Some(&os),
+                        Some(&peer_addr),
+                    );
+                }
+                res
+            }
+            Err(_) => Err("PKI store lock poisoned".to_string()),
+        };
+        match enrolled {
+            Ok((new_rec, cert_pem, key_pem)) => {
+                audit.record(
+                    "agent",
+                    &peer_addr,
+                    "agent.auto_enrolled",
+                    &new_rec.device_name,
+                    "ok",
+                    &format!(
+                        "key={} via_fleet_key={} host={} os={}",
+                        new_rec.id, key_record.id, hostname, os
+                    ),
+                );
+                if let Ok(wf) = WireFrame::control(&ServerMessage::EnrollIdentity {
+                    client_key_id: new_rec.id,
+                    device_name: new_rec.device_name,
+                    client_cert_pem: cert_pem,
+                    client_key_pem: key_pem,
+                }) {
+                    let _ = write_frame(&mut writer, &wf).await;
+                }
+            }
+            Err(reason) => {
+                audit.record(
+                    "agent",
+                    &peer_addr,
+                    "agent.enroll_denied",
+                    &hostname,
+                    "denied",
+                    &reason,
+                );
+                if let Ok(wf) = WireFrame::control(&ServerMessage::Revoked { reason }) {
+                    let _ = write_frame(&mut writer, &wf).await;
+                }
+            }
+        }
+        return;
+    }
 
     let welcome = ServerMessage::Welcome {
         client_key_id: key_record.id.clone(),

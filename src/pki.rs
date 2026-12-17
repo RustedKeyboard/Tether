@@ -4,7 +4,7 @@ use crate::crypto::{
 };
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use tether_common::{
@@ -79,6 +79,18 @@ pub struct ClientKeyRecord {
     pub desktop_codec: DesktopCodec,
     #[serde(default)]
     pub auto_persist: bool,
+    #[serde(default)]
+    pub is_enrollment_key: bool,
+    #[serde(default)]
+    pub enrollment_expires_at: Option<u64>,
+    #[serde(default)]
+    pub max_enrollments: Option<u32>,
+    #[serde(default)]
+    pub enrolled_count: u32,
+    #[serde(default)]
+    pub enrolled_via_key_id: Option<String>,
+    #[serde(default)]
+    pub machine_id: Option<String>,
     pub cert_sha256: String,
     #[serde(default)]
     pub pending_cert_sha256: Option<String>,
@@ -101,6 +113,9 @@ struct PkiStoreFile {
 }
 
 const PKI_STORE_AAD: &[u8] = b"tether-pki-store-v1";
+pub const DEFAULT_ENROLLMENT_TTL_HOURS: u64 = 24;
+const MAX_ENROLLMENT_TTL_HOURS: u64 = 24 * 365 * 10;
+const MAX_ENROLLMENTS_CAP: u32 = 100_000;
 
 pub struct PkiStore {
     store_path: PathBuf,
@@ -298,6 +313,7 @@ impl PkiStore {
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .map_err(|e| format!("Failed to self-sign CA certificate: {}", e))?;
+        let ca_issuer = Issuer::new(ca_params, &ca_key);
 
         let ca_fingerprint_sha256 = sha256_hex(ca_cert.der().as_ref());
 
@@ -316,7 +332,7 @@ impl PkiStore {
         srv_params.not_before = date_time_ymd(2025, 1, 1);
         srv_params.not_after = date_time_ymd(2036, 12, 31);
         let server_cert = srv_params
-            .signed_by(&server_key, &ca_cert, &ca_key)
+            .signed_by(&server_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign server leaf certificate: {}", e))?;
 
         let group = KeyGroup {
@@ -367,11 +383,48 @@ impl PkiStore {
         fallback_server_addr: Option<String>,
         desktop_codec: DesktopCodec,
         auto_persist: bool,
+        use_hostname: bool,
+        enrollment_ttl_hours: Option<u64>,
+        max_enrollments: Option<u32>,
     ) -> Result<(ClientKeyRecord, StampedClientConfig, Vec<u8>), String> {
-        let dev = device_name.trim();
-        if dev.is_empty() || dev.len() > 64 {
-            return Err("Device name must be 1-64 characters".to_string());
-        }
+        let dev = if use_hostname {
+            "Auto (Computer Name)"
+        } else {
+            let trimmed = device_name.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                return Err("Device name must be 1-64 characters".to_string());
+            }
+            trimmed
+        };
+        let created_at = now_epoch_secs();
+        let (enrollment_expires_at, clean_max_enrollments) = if use_hostname {
+            let exp = match enrollment_ttl_hours {
+                Some(0) => None,
+                Some(hours) => {
+                    let clamped = hours.min(MAX_ENROLLMENT_TTL_HOURS);
+                    Some(created_at.saturating_add(clamped.saturating_mul(3600)))
+                }
+                None => Some(created_at.saturating_add(DEFAULT_ENROLLMENT_TTL_HOURS * 3600)),
+            };
+            let max_cap = match max_enrollments {
+                Some(0) => {
+                    return Err(
+                        "Max enrollments must be at least 1 (or leave blank for unlimited)"
+                            .to_string(),
+                    );
+                }
+                Some(n) if n > MAX_ENROLLMENTS_CAP => {
+                    return Err(format!(
+                        "Max enrollments cannot exceed {}",
+                        MAX_ENROLLMENTS_CAP
+                    ));
+                }
+                other => other,
+            };
+            (exp, max_cap)
+        } else {
+            (None, None)
+        };
         let addr = server_addr.trim();
         if addr.is_empty() || addr.len() > 128 || !addr.contains(':') {
             return Err(
@@ -415,11 +468,8 @@ impl PkiStore {
 
         let ca_key = KeyPair::from_pem(&group.ca_key_pem)
             .map_err(|e| format!("Failed to load group CA private key: {}", e))?;
-        let ca_params = CertificateParams::from_ca_cert_pem(&group.ca_cert_pem)
+        let ca_issuer = Issuer::from_ca_cert_pem(&group.ca_cert_pem, &ca_key)
             .map_err(|e| format!("Failed to parse group CA cert PEM: {}", e))?;
-        let ca_cert = ca_params
-            .self_signed(&ca_key)
-            .map_err(|e| format!("Failed to reconstruct CA issuer: {}", e))?;
 
         let client_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
             .map_err(|e| format!("Failed to generate client Ed25519 keypair: {}", e))?;
@@ -435,7 +485,7 @@ impl PkiStore {
         cli_params.not_before = date_time_ymd(2025, 1, 1);
         cli_params.not_after = date_time_ymd(2036, 12, 31);
         let client_cert = cli_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign client certificate: {}", e))?;
 
         let cert_sha256 = sha256_hex(client_cert.der().as_ref());
@@ -452,6 +502,7 @@ impl PkiStore {
             label: clean_label.clone(),
             desktop_codec,
             auto_persist,
+            use_hostname,
             ca_cert_pem: group.ca_cert_pem.clone(),
             client_cert_pem: client_cert.pem(),
             client_key_pem: client_key.serialize_pem(),
@@ -464,11 +515,17 @@ impl PkiStore {
             label: clean_label,
             desktop_codec,
             auto_persist,
+            is_enrollment_key: use_hostname,
+            enrollment_expires_at,
+            max_enrollments: clean_max_enrollments,
+            enrolled_count: 0,
+            enrolled_via_key_id: None,
+            machine_id: None,
             cert_sha256,
             pending_cert_sha256: None,
             server_addr: addr.to_string(),
             fallback_server_addr: clean_fallback,
-            created_at: now_epoch_secs(),
+            created_at,
             last_seen_epoch: None,
             last_hostname: None,
             last_os: None,
@@ -479,6 +536,7 @@ impl PkiStore {
         Ok((record, stamped, ca_key.serialize_der()))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn mint_and_stamp_client(
         &mut self,
@@ -491,6 +549,36 @@ impl PkiStore {
         auto_persist: bool,
         template_bytes: &[u8],
     ) -> Result<(ClientKeyRecord, Vec<u8>), String> {
+        self.mint_and_stamp_client_ex(
+            group_id,
+            device_name,
+            label,
+            server_addr,
+            fallback_server_addr,
+            desktop_codec,
+            auto_persist,
+            false,
+            None,
+            None,
+            template_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_and_stamp_client_ex(
+        &mut self,
+        group_id: &str,
+        device_name: String,
+        label: String,
+        server_addr: String,
+        fallback_server_addr: Option<String>,
+        desktop_codec: DesktopCodec,
+        auto_persist: bool,
+        use_hostname: bool,
+        enrollment_ttl_hours: Option<u64>,
+        max_enrollments: Option<u32>,
+        template_bytes: &[u8],
+    ) -> Result<(ClientKeyRecord, Vec<u8>), String> {
         let (record, stamped, ca_key_der) = self.mint_client_material(
             group_id,
             device_name,
@@ -499,6 +587,9 @@ impl PkiStore {
             fallback_server_addr,
             desktop_codec,
             auto_persist,
+            use_hostname,
+            enrollment_ttl_hours,
+            max_enrollments,
         )?;
         let exe_bytes = stamp_client_binary(template_bytes, &stamped, &ca_key_der)?;
         self.client_keys.push(record.clone());
@@ -509,7 +600,7 @@ impl PkiStore {
     /// Mint a per-device Ed25519 client identity and return a cryptographically signed
     /// portable `.tethercfg` profile (used by Android / mobile companion apps).
     #[allow(clippy::too_many_arguments)]
-    pub fn mint_signed_profile(
+    pub fn mint_signed_profile_ex(
         &mut self,
         group_id: &str,
         device_name: String,
@@ -518,6 +609,9 @@ impl PkiStore {
         fallback_server_addr: Option<String>,
         desktop_codec: DesktopCodec,
         auto_persist: bool,
+        use_hostname: bool,
+        enrollment_ttl_hours: Option<u64>,
+        max_enrollments: Option<u32>,
     ) -> Result<(ClientKeyRecord, SignedClientProfile), String> {
         let (record, stamped, ca_key_der) = self.mint_client_material(
             group_id,
@@ -527,11 +621,193 @@ impl PkiStore {
             fallback_server_addr,
             desktop_codec,
             auto_persist,
+            use_hostname,
+            enrollment_ttl_hours,
+            max_enrollments,
         )?;
         let profile = create_signed_profile(&stamped, &ca_key_der)?;
         self.client_keys.push(record.clone());
         self.save()?;
         Ok((record, profile))
+    }
+
+    /// Auto-enroll an individual machine connecting via a reusable "Use Computer Name"
+    /// fleet enrollment key. Mints a unique per-machine Ed25519 mTLS identity named after
+    /// the computer's hostname so each machine gets its own session and independent revocation.
+    pub fn enroll_device_from_fleet_key(
+        &mut self,
+        fleet_key_id: &str,
+        raw_hostname: &str,
+        machine_id: Option<String>,
+    ) -> Result<(ClientKeyRecord, String, String), String> {
+        let fleet_idx = self
+            .client_keys
+            .iter()
+            .position(|k| k.id == fleet_key_id)
+            .ok_or_else(|| "Fleet enrollment key not found".to_string())?;
+        let fleet_key = self.client_keys[fleet_idx].clone();
+        if fleet_key.revoked || !fleet_key.is_enrollment_key {
+            return Err("Fleet enrollment key is invalid or revoked".to_string());
+        }
+        if let Some(exp) = fleet_key.enrollment_expires_at {
+            if now_epoch_secs() >= exp {
+                return Err("Fleet enrollment key has expired".to_string());
+            }
+        }
+        let group = self
+            .groups
+            .iter()
+            .find(|g| g.id == fleet_key.group_id)
+            .cloned()
+            .ok_or_else(|| format!("Key group '{}' not found", fleet_key.group_id))?;
+
+        let clean_machine_id = machine_id
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref mid) = clean_machine_id {
+            if self.client_keys.iter().any(|k| {
+                k.group_id == group.id
+                    && k.revoked
+                    && k.machine_id.as_deref() == Some(mid.as_str())
+            }) {
+                return Err(
+                    "This computer's enrolled key was revoked by an administrator".to_string(),
+                );
+            }
+        }
+
+        let clean_host: String = raw_hostname
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let fallback_suffix = random_id("pc")?;
+        let device_name = if clean_host.is_empty() || clean_host.eq_ignore_ascii_case("unknown-host")
+        {
+            format!("Device-{}", fallback_suffix.strip_prefix("pc_").unwrap_or(&fallback_suffix))
+        } else {
+            clean_host
+        };
+
+        // Re-use existing active key record if the same machine_id re-enrolls via the same fleet key.
+        let existing_idx = clean_machine_id.as_ref().and_then(|mid| {
+            self.client_keys.iter().position(|k| {
+                k.group_id == group.id
+                    && !k.revoked
+                    && !k.is_enrollment_key
+                    && k.enrolled_via_key_id.as_deref() == Some(fleet_key.id.as_str())
+                    && k.machine_id.as_deref() == Some(mid.as_str())
+            })
+        });
+
+        if existing_idx.is_none() {
+            if let Some(limit) = fleet_key.max_enrollments {
+                if fleet_key.enrolled_count >= limit {
+                    return Err(format!(
+                        "Fleet enrollment key reached its maximum enrollment limit ({}/{})",
+                        fleet_key.enrolled_count, limit
+                    ));
+                }
+            }
+        }
+
+        let client_key_id = match existing_idx {
+            Some(idx) => self.client_keys[idx].id.clone(),
+            None => random_id("key")?,
+        };
+
+        let ca_key = KeyPair::from_pem(&group.ca_key_pem)
+            .map_err(|e| format!("Failed to load group CA private key: {}", e))?;
+        let ca_issuer = Issuer::from_ca_cert_pem(&group.ca_cert_pem, &ca_key)
+            .map_err(|e| format!("Failed to parse group CA cert PEM: {}", e))?;
+
+        let client_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
+            .map_err(|e| format!("Failed to generate enrolled client Ed25519 keypair: {}", e))?;
+        let client_san = format!("{}.{}.client.tether.internal", client_key_id, group.id);
+        let mut cli_params = CertificateParams::new(vec![client_san])
+            .map_err(|e| format!("Failed to initialize enrolled client cert params: {}", e))?;
+        cli_params.is_ca = IsCa::NoCa;
+        cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        cli_params
+            .distinguished_name
+            .push(DnType::CommonName, client_key_id.clone());
+        cli_params.not_before = date_time_ymd(2025, 1, 1);
+        cli_params.not_after = date_time_ymd(2036, 12, 31);
+        let client_cert = cli_params
+            .signed_by(&client_key, &ca_issuer)
+            .map_err(|e| format!("Failed to sign enrolled client certificate: {}", e))?;
+
+        let cert_sha256 = sha256_hex(client_cert.der().as_ref());
+        let cert_pem = client_cert.pem();
+        let key_pem = client_key.serialize_pem();
+
+        let record = if let Some(idx) = existing_idx {
+            let rec = &mut self.client_keys[idx];
+            rec.device_name = device_name;
+            rec.cert_sha256 = cert_sha256;
+            rec.pending_cert_sha256 = None;
+            rec.clone()
+        } else {
+            let label = if fleet_key.label.is_empty() || fleet_key.label == "default" {
+                "auto-enrolled".to_string()
+            } else {
+                format!("auto:{}", fleet_key.label).chars().take(48).collect()
+            };
+            let rec = ClientKeyRecord {
+                id: client_key_id,
+                group_id: group.id,
+                device_name,
+                label,
+                desktop_codec: fleet_key.desktop_codec,
+                auto_persist: fleet_key.auto_persist,
+                is_enrollment_key: false,
+                enrollment_expires_at: None,
+                max_enrollments: None,
+                enrolled_count: 0,
+                enrolled_via_key_id: Some(fleet_key.id.clone()),
+                machine_id: clean_machine_id,
+                cert_sha256,
+                pending_cert_sha256: None,
+                server_addr: fleet_key.server_addr.clone(),
+                fallback_server_addr: fleet_key.fallback_server_addr.clone(),
+                created_at: now_epoch_secs(),
+                last_seen_epoch: None,
+                last_hostname: None,
+                last_os: None,
+                last_peer_addr: None,
+                revoked: false,
+            };
+            self.client_keys[fleet_idx].enrolled_count =
+                self.client_keys[fleet_idx].enrolled_count.saturating_add(1);
+            self.client_keys.push(rec.clone());
+            rec
+        };
+
+        self.save()?;
+        Ok((record, cert_pem, key_pem))
+    }
+
+    #[cfg(test)]
+    pub fn set_enrollment_expires_at_for_test(
+        &mut self,
+        key_id: &str,
+        expires_at: Option<u64>,
+    ) -> bool {
+        if let Some(rec) = self.client_keys.iter_mut().find(|k| k.id == key_id) {
+            rec.enrollment_expires_at = expires_at;
+            let _ = self.save();
+            return true;
+        }
+        false
     }
 
     /// Re-stamp an existing non-revoked client key onto an updated `template_bytes` binary
@@ -562,11 +838,8 @@ impl PkiStore {
 
         let ca_key = KeyPair::from_pem(&group.ca_key_pem)
             .map_err(|e| format!("Failed to load group CA private key: {}", e))?;
-        let ca_params = CertificateParams::from_ca_cert_pem(&group.ca_cert_pem)
+        let ca_issuer = Issuer::from_ca_cert_pem(&group.ca_cert_pem, &ca_key)
             .map_err(|e| format!("Failed to parse group CA cert PEM: {}", e))?;
-        let ca_cert = ca_params
-            .self_signed(&ca_key)
-            .map_err(|e| format!("Failed to reconstruct CA issuer: {}", e))?;
 
         let client_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
             .map_err(|e| format!("Failed to generate replacement client keypair: {}", e))?;
@@ -582,7 +855,7 @@ impl PkiStore {
         cli_params.not_before = date_time_ymd(2025, 1, 1);
         cli_params.not_after = date_time_ymd(2036, 12, 31);
         let client_cert = cli_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &ca_issuer)
             .map_err(|e| format!("Failed to sign replacement client certificate: {}", e))?;
 
         let new_cert_sha256 = sha256_hex(client_cert.der().as_ref());
@@ -599,6 +872,7 @@ impl PkiStore {
             label: existing.label.clone(),
             desktop_codec: existing.desktop_codec,
             auto_persist: existing.auto_persist,
+            use_hostname: existing.is_enrollment_key,
             ca_cert_pem: group.ca_cert_pem.clone(),
             client_cert_pem: client_cert.pem(),
             client_key_pem: client_key.serialize_pem(),

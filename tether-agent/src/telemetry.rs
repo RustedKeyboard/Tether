@@ -4,21 +4,24 @@ use std::net::IpAddr;
 use sysinfo::{Disks, Networks, System};
 
 pub struct TelemetryCollector {
-    sys: System,
-    disks: Disks,
-    networks: Networks,
+    sys: Option<System>,
+    disks: Option<Disks>,
+    networks: Option<Networks>,
     os_version: String,
 }
 
 impl TelemetryCollector {
     pub fn new() -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-        let disks = Disks::new_with_refreshed_list();
-        let networks = Networks::new_with_refreshed_list();
+        let mut sys = System::new().ok();
+        if let Some(ref mut s) = sys {
+            s.refresh_cpu_usage();
+            s.refresh_memory();
+        }
+        let disks = Disks::new_with_refreshed_list().ok();
+        let networks = Networks::new_with_refreshed_list().ok();
         let os_version = System::long_os_version()
-            .or_else(System::name)
+            .ok()
+            .or_else(|| System::name().ok())
             .unwrap_or_else(|| std::env::consts::OS.to_string());
         Self {
             sys,
@@ -29,39 +32,49 @@ impl TelemetryCollector {
     }
 
     pub fn sample(&mut self) -> SystemTelemetry {
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
-        self.disks.refresh(true);
-        self.networks.refresh(true);
-
-        let cpu_percent = self.sys.global_cpu_usage().clamp(0.0, 100.0);
-        let mem_total_bytes = self.sys.total_memory();
-        let mem_used_bytes = self.sys.used_memory().min(mem_total_bytes);
+        let (cpu_percent, mem_total_bytes, mem_used_bytes) = if let Some(ref mut s) = self.sys {
+            s.refresh_cpu_usage();
+            s.refresh_memory();
+            let total = s.total_memory();
+            (
+                s.global_cpu_usage().clamp(0.0, 100.0),
+                total,
+                s.used_memory().min(total),
+            )
+        } else {
+            (0.0, 0, 0)
+        };
 
         // Deduplicate disk mount points / devices when summing total & used bytes.
         let mut seen_mounts = BTreeSet::new();
         let mut disk_total_bytes: u64 = 0;
         let mut disk_used_bytes: u64 = 0;
-        for d in self.disks.list() {
-            let total = d.total_space();
-            if total == 0 {
-                continue;
+        if let Some(ref mut disks) = self.disks {
+            disks.refresh(true);
+            for d in disks.iter() {
+                let total = d.total_space();
+                if total == 0 {
+                    continue;
+                }
+                let mount_key = d.mount_point().to_string_lossy().into_owned();
+                if !seen_mounts.insert(mount_key) {
+                    continue;
+                }
+                let avail = d.available_space().min(total);
+                disk_total_bytes = disk_total_bytes.saturating_add(total);
+                disk_used_bytes = disk_used_bytes.saturating_add(total.saturating_sub(avail));
             }
-            let mount_key = d.mount_point().to_string_lossy().into_owned();
-            if !seen_mounts.insert(mount_key) {
-                continue;
-            }
-            let avail = d.available_space().min(total);
-            disk_total_bytes = disk_total_bytes.saturating_add(total);
-            disk_used_bytes = disk_used_bytes.saturating_add(total.saturating_sub(avail));
         }
 
         let mut ips = BTreeSet::new();
-        for (_iface, data) in self.networks.iter() {
-            for ipnet in data.ip_networks() {
-                if let IpAddr::V4(v4) = ipnet.addr {
-                    if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
-                        ips.insert(v4.to_string());
+        if let Some(ref mut networks) = self.networks {
+            networks.refresh(true);
+            for (_iface, data) in networks.iter() {
+                for ipnet in data.ip_networks() {
+                    if let IpAddr::V4(v4) = ipnet.addr {
+                        if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                            ips.insert(v4.to_string());
+                        }
                     }
                 }
             }
@@ -73,7 +86,7 @@ impl TelemetryCollector {
             mem_total_bytes,
             disk_used_bytes,
             disk_total_bytes,
-            system_uptime_secs: System::uptime(),
+            system_uptime_secs: System::uptime().unwrap_or(0),
             local_ips: ips.into_iter().take(6).collect(),
             os_version: self.os_version.clone(),
         }

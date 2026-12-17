@@ -301,8 +301,8 @@ fn run_capture_loop(
             if h264_encoder.is_none() || h264_dims != (ew, eh) {
                 let bps = ((snap.quality as u32) * 35_000).clamp(600_000, 4_500_000);
                 let cfg = EncoderConfig::new()
-                    .set_bitrate_bps(bps)
-                    .max_frame_rate(snap.fps as f32);
+                    .bitrate(openh264::encoder::BitRate::from_bps(bps))
+                    .max_frame_rate(openh264::encoder::FrameRate::from_hz(snap.fps as f32));
                 match H264Encoder::with_api_config(OpenH264API::from_source(), cfg) {
                     Ok(enc) => {
                         h264_encoder = Some(enc);

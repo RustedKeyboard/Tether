@@ -1,7 +1,8 @@
 use crate::crypto::{
     set_private_dir_permissions, set_private_file_permissions, EncryptedEnvelope, MasterKey,
 };
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use constant_time_eq::constant_time_eq;
 use qrcode::render::svg;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder as TotpBuilder, Secret, Totp};
 
 pub const SESSION_COOKIE_NAME: &str = "tether_session";
 pub const SESSION_TTL_SECS: u64 = 12 * 3600;
@@ -294,14 +295,8 @@ fn sanitize_group_ids(raw: Vec<String>) -> Vec<String> {
 }
 
 fn hash_password(password: &str) -> Result<String, AuthError> {
-    let rng = SystemRandom::new();
-    let mut salt_bytes = [0u8; 16];
-    rng.fill(&mut salt_bytes)
-        .map_err(|_| AuthError::Internal("CSPRNG failure generating password salt".to_string()))?;
-    let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|e| AuthError::Internal(format!("Salt encoding failed: {}", e)))?;
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| AuthError::Internal(format!("Password hashing failed: {}", e)))
 }
@@ -316,8 +311,14 @@ fn verify_password(password: &str, phc: &str) -> bool {
         .is_ok()
 }
 
-fn build_totp(secret_bytes: Vec<u8>) -> Result<TOTP, AuthError> {
-    TOTP::new(Algorithm::SHA1, 6, 1, 30, secret_bytes)
+fn build_totp(secret_bytes: Vec<u8>) -> Result<Totp, AuthError> {
+    TotpBuilder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(Secret::new(secret_bytes.into_boxed_slice()))
+        .build()
         .map_err(|e| AuthError::Internal(format!("Failed to initialize TOTP: {}", e)))
 }
 
@@ -345,7 +346,7 @@ fn verify_totp_no_replay(
     ];
 
     for step in steps {
-        let expected = totp.generate(step * 30);
+        let expected = totp.generate(step * 30).to_string();
         if constant_time_eq(expected.as_bytes(), code.as_bytes()) {
             if let Some(prev) = *last_totp_step {
                 if step <= prev {
@@ -1187,11 +1188,9 @@ impl AuthManager {
             .ok_or_else(|| AuthError::BadRequest("Account not found".to_string()))?
             .clone();
 
-        let secret = Secret::generate_secret();
-        let secret_bytes = secret
-            .to_bytes()
-            .map_err(|e| AuthError::Internal(format!("TOTP secret decode error: {}", e)))?;
-        let secret_base32 = secret.to_encoded().to_string();
+        let secret = Secret::generate();
+        let secret_bytes = secret.as_bytes().to_vec();
+        let secret_base32 = secret.to_base32();
         let _ = build_totp(secret_bytes.clone())?;
         let otpauth_url = build_otpauth_url(&acct.username, &secret_base32);
 

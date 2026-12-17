@@ -295,6 +295,8 @@ pub struct StampedClientConfig {
     pub desktop_codec: DesktopCodec,
     #[serde(default)]
     pub auto_persist: bool,
+    #[serde(default)]
+    pub use_hostname: bool,
     pub ca_cert_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
@@ -683,6 +685,8 @@ pub enum ClientMessage {
         persistence_installed: bool,
         #[serde(default)]
         target_id: Option<String>,
+        #[serde(default)]
+        machine_id: Option<String>,
     },
     Heartbeat {
         uptime_secs: u64,
@@ -796,6 +800,14 @@ pub enum ServerMessage {
         heartbeat_interval_secs: u64,
         #[serde(default = "default_thumbnail_interval")]
         thumbnail_interval_secs: u64,
+    },
+    /// Issued when an agent connects using a reusable "Use Computer Name" fleet enrollment key.
+    /// The agent saves this unique per-machine mTLS identity locally and reconnects immediately.
+    EnrollIdentity {
+        client_key_id: String,
+        device_name: String,
+        client_cert_pem: String,
+        client_key_pem: String,
     },
     ThumbnailConfig {
         interval_secs: u64,

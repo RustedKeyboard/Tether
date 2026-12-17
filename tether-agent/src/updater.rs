@@ -305,6 +305,7 @@ mod tests {
             label: "primary".to_string(),
             desktop_codec: DesktopCodec::Auto,
             auto_persist: false,
+            use_hostname: false,
             ca_cert_pem: "CA".to_string(),
             client_cert_pem: "CERT".to_string(),
             client_key_pem: "KEY".to_string(),

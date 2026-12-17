@@ -361,6 +361,7 @@ async fn run_single_session(
         desktop_codec: DesktopCodec::JpegTiles,
         persistence_installed: config.auto_persist,
         target_id: Some("android-apk".to_string()),
+        machine_id: None,
     };
     let hello_frame = match WireFrame::control(&hello) {
         Ok(f) => f,
@@ -725,6 +726,7 @@ async fn run_single_session(
                                         let _ = high_tx.try_send(f);
                                     }
                                 }
+                                ServerMessage::EnrollIdentity { .. } => {}
                             }
                         }
                         FrameType::FileChunk => {

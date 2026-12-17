@@ -344,9 +344,21 @@ enum KeysAction {
         #[arg(long)]
         group: String,
 
-        /// Device name (multiple unique keys can be minted for the same device)
+        /// Device name (omit or pass --use-hostname to create a reusable fleet installer that pulls each computer's hostname)
         #[arg(long)]
-        device: String,
+        device: Option<String>,
+
+        /// Create a reusable fleet installer that auto-detects each computer's hostname on first connect
+        #[arg(long, default_value_t = false)]
+        use_hostname: bool,
+
+        /// Fleet enrollment key lifetime in hours when --use-hostname is set (default: 24; pass 0 for never/manual revoke)
+        #[arg(long)]
+        enroll_ttl_hours: Option<u64>,
+
+        /// Optional maximum number of computers that may enroll with this --use-hostname fleet key (omit for unlimited)
+        #[arg(long)]
+        max_enrollments: Option<u32>,
 
         /// Optional key label (e.g. primary, backup)
         #[arg(long, default_value = "default")]
@@ -869,7 +881,14 @@ struct CreateGroupRequest {
 #[derive(Deserialize)]
 struct GenerateClientRequest {
     group_id: String,
+    #[serde(default)]
     device_name: String,
+    #[serde(default)]
+    use_hostname: bool,
+    #[serde(default)]
+    enrollment_ttl_hours: Option<u64>,
+    #[serde(default)]
+    max_enrollments: Option<u32>,
     #[serde(default)]
     label: String,
     #[serde(default)]
@@ -988,6 +1007,11 @@ struct ClientKeyView {
     label: String,
     desktop_codec: DesktopCodec,
     auto_persist: bool,
+    is_enrollment_key: bool,
+    enrollment_expires_at: Option<u64>,
+    max_enrollments: Option<u32>,
+    enrolled_count: u32,
+    enrolled_via_key_id: Option<String>,
     persistence_installed: Option<bool>,
     agent_version: Option<String>,
     target_id: Option<String>,
@@ -1080,6 +1104,9 @@ fn handle_keys_cli(args: &Args, action: KeysAction) -> Result<(), String> {
         KeysAction::GenerateClient {
             group,
             device,
+            use_hostname,
+            enroll_ttl_hours,
+            max_enrollments,
             label,
             server_addr,
             fallback_addr,
@@ -1121,14 +1148,23 @@ fn handle_keys_cli(args: &Args, action: KeysAction) -> Result<(), String> {
                 }
             });
             let parsed_codec = DesktopCodec::from_str_loose(&codec);
-            let (rec, exe_bytes) = store.mint_and_stamp_client(
+            let effective_use_hostname = use_hostname
+                || device
+                    .as_deref()
+                    .map(|d| d.trim().is_empty() || d.trim().eq_ignore_ascii_case("auto"))
+                    .unwrap_or(true);
+            let device_str = device.unwrap_or_default();
+            let (rec, exe_bytes) = store.mint_and_stamp_client_ex(
                 &group,
-                device,
+                device_str,
                 label,
                 connect_addr,
                 fallback_addr,
                 parsed_codec,
                 auto_persist,
+                effective_use_hostname,
+                enroll_ttl_hours,
+                max_enrollments,
                 &template,
             )?;
             if let Some(parent) = out.parent() {
@@ -1152,6 +1188,19 @@ fn handle_keys_cli(args: &Args, action: KeysAction) -> Result<(), String> {
             println!("  Client Key:  {}", rec.id);
             println!("  Group ID:    {}", rec.group_id);
             println!("  Device:      {} (label='{}')", rec.device_name, rec.label);
+            if rec.is_enrollment_key {
+                let exp_desc = match rec.enrollment_expires_at {
+                    Some(ts) => format!("epoch {} ({}h TTL)", ts, enroll_ttl_hours.unwrap_or(pki::DEFAULT_ENROLLMENT_TTL_HOURS)),
+                    None => "Never (manual revoke — remember to revoke after rollout)".to_string(),
+                };
+                let max_desc = match rec.max_enrollments {
+                    Some(cap) => format!("{}", cap),
+                    None => "Unlimited".to_string(),
+                };
+                println!("  Fleet Mode:  Use Computer Name (auto-enrolls each PC)");
+                println!("  Expires:     {}", exp_desc);
+                println!("  Max Enrolls: {}", max_desc);
+            }
             println!("  Codec:       {}", rec.desktop_codec.as_str());
             println!("  Server Addr: {}", rec.server_addr);
             println!("  Cert SHA256: {}", rec.cert_sha256);
@@ -1161,10 +1210,33 @@ fn handle_keys_cli(args: &Args, action: KeysAction) -> Result<(), String> {
             if clients.is_empty() {
                 println!("No client keys issued.");
             } else {
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 for c in clients {
-                    let status = if c.revoked { "REVOKED" } else { "ACTIVE" };
+                    let status = if c.revoked {
+                        "REVOKED"
+                    } else if c.is_enrollment_key
+                        && c.enrollment_expires_at.is_some_and(|exp| now_ts >= exp)
+                    {
+                        "EXPIRED"
+                    } else if c.is_enrollment_key {
+                        "FLEET"
+                    } else {
+                        "ACTIVE"
+                    };
+                    let fleet_extra = if c.is_enrollment_key {
+                        let cap = c
+                            .max_enrollments
+                            .map(|m| format!("{}/{}", c.enrolled_count, m))
+                            .unwrap_or_else(|| format!("{}", c.enrolled_count));
+                        format!("  enrolled={}", cap)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{}  [{}]  device='{}'  label='{}'  codec='{}'  group='{}'  addr='{}'  cert={}",
+                        "{}  [{}]  device='{}'  label='{}'  codec='{}'  group='{}'  addr='{}'{}  cert={}",
                         c.id,
                         status,
                         c.device_name,
@@ -1172,6 +1244,7 @@ fn handle_keys_cli(args: &Args, action: KeysAction) -> Result<(), String> {
                         c.desktop_codec.as_str(),
                         c.group_id,
                         c.server_addr,
+                        fleet_extra,
                         &c.cert_sha256[..16]
                     );
                 }
@@ -5202,6 +5275,11 @@ fn build_client_keys_json(state: &AppState, actor: &AuthedUser) -> String {
                 label: k.label.clone(),
                 desktop_codec: k.desktop_codec,
                 auto_persist: k.auto_persist,
+                is_enrollment_key: k.is_enrollment_key,
+                enrollment_expires_at: k.enrollment_expires_at,
+                max_enrollments: k.max_enrollments,
+                enrolled_count: k.enrolled_count,
+                enrolled_via_key_id: k.enrolled_via_key_id.clone(),
                 persistence_installed: live.map(|s| s.persistence_installed),
                 agent_version: agent_ver,
                 target_id: live.and_then(|s| s.target_id.clone()),
@@ -5227,7 +5305,16 @@ fn build_client_keys_json(state: &AppState, actor: &AuthedUser) -> String {
         })
         .collect();
 
-    serde_json::json!({ "server_version": SERVER_VERSION, "clients": clients }).to_string()
+    let server_now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    serde_json::json!({
+        "server_version": SERVER_VERSION,
+        "server_now_epoch": server_now_epoch,
+        "clients": clients
+    })
+    .to_string()
 }
 
 fn handle_upsert_script(
@@ -5794,7 +5881,7 @@ fn handle_generate_client_profile(
         .unwrap_or_else(|| state.agent_bind_addr.clone());
 
     let result = match state.pki.write() {
-        Ok(mut guard) => guard.mint_signed_profile(
+        Ok(mut guard) => guard.mint_signed_profile_ex(
             &req.group_id,
             req.device_name,
             req.label,
@@ -5802,6 +5889,9 @@ fn handle_generate_client_profile(
             req.fallback_server_addr,
             req.desktop_codec,
             req.auto_persist,
+            req.use_hostname,
+            req.enrollment_ttl_hours,
+            req.max_enrollments,
         ),
         Err(_) => Err("PKI store lock poisoned".to_string()),
     };
@@ -5972,7 +6062,7 @@ async fn handle_generate_client_exe<S: AsyncWrite + Unpin>(
 
     let result = {
         match state.pki.write() {
-            Ok(mut guard) => guard.mint_and_stamp_client(
+            Ok(mut guard) => guard.mint_and_stamp_client_ex(
                 &req.group_id,
                 req.device_name,
                 req.label,
@@ -5980,6 +6070,9 @@ async fn handle_generate_client_exe<S: AsyncWrite + Unpin>(
                 req.fallback_server_addr,
                 req.desktop_codec,
                 req.auto_persist,
+                req.use_hostname,
+                req.enrollment_ttl_hours,
+                req.max_enrollments,
                 &template_bytes,
             ),
             Err(_) => Err("PKI store lock poisoned".to_string()),
@@ -5988,7 +6081,11 @@ async fn handle_generate_client_exe<S: AsyncWrite + Unpin>(
 
     match result {
         Ok((record, exe_bytes)) => {
-            let safe_dev = sanitize_filename_segment(&record.device_name);
+            let safe_dev = if record.is_enrollment_key {
+                "fleet".to_string()
+            } else {
+                sanitize_filename_segment(&record.device_name)
+            };
             let short_id = record.id.strip_prefix("key_").unwrap_or(&record.id);
             let filename = selected_target.download_filename(&safe_dev, short_id);
             let disposition = format!("attachment; filename=\"{}\"", filename);
@@ -6000,6 +6097,19 @@ async fn handle_generate_client_exe<S: AsyncWrite + Unpin>(
                 ("X-Tether-Desktop-Codec", record.desktop_codec.as_str()),
                 ("X-Tether-Target-OS", selected_target.id()),
             ];
+            let fleet_audit = if record.is_enrollment_key {
+                let exp = record
+                    .enrollment_expires_at
+                    .map(|ts| ts.to_string())
+                    .unwrap_or_else(|| "never".to_string());
+                let max = record
+                    .max_enrollments
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "unlimited".to_string());
+                format!(" fleet=true expires={} max_enrollments={}", exp, max)
+            } else {
+                String::new()
+            };
             state.audit.record(
                 actor,
                 peer_ip,
@@ -6007,10 +6117,11 @@ async fn handle_generate_client_exe<S: AsyncWrite + Unpin>(
                 &record.device_name,
                 "ok",
                 &format!(
-                    "key={} group={} target={}",
+                    "key={} group={} target={}{}",
                     record.id,
                     record.group_id,
-                    selected_target.id()
+                    selected_target.id(),
+                    fleet_audit
                 ),
             );
             send_bytes_response(
@@ -6356,6 +6467,9 @@ fn collect_device_views(state: &AppState, actor: Option<&AuthedUser>) -> Vec<Dev
         let live_snapshots = state.sessions.snapshots();
         let mut grouped: BTreeMap<String, Vec<&pki::ClientKeyRecord>> = BTreeMap::new();
         for k in guard.client_keys() {
+            if k.is_enrollment_key {
+                continue;
+            }
             if let Some(u) = actor {
                 if !u.can_access_group(&k.group_id) {
                     continue;
@@ -7912,18 +8026,16 @@ mod tests {
         let secret_b32 = begin_json["secret_base32"].as_str().unwrap();
         assert!(begin_json["qr_svg"].as_str().unwrap().contains("<svg"));
 
-        let secret_bytes = totp_rs::Secret::Encoded(secret_b32.to_string())
-            .to_bytes()
+        let secret = totp_rs::Secret::try_from_base32(secret_b32).unwrap();
+        let totp = totp_rs::Builder::new()
+            .with_algorithm(totp_rs::Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .build()
             .unwrap();
-        let totp = totp_rs::TOTP::new(
-            totp_rs::Algorithm::SHA1,
-            6,
-            1,
-            30,
-            secret_bytes,
-        )
-        .unwrap();
-        let code = totp.generate_current().unwrap();
+        let code = totp.generate_current().to_string();
 
         let confirm_body = serde_json::json!({ "code": code }).to_string();
         let confirm_resp = send_raw(
@@ -9762,5 +9874,461 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn e2e_fleet_use_hostname_enrolls_multiple_pcs_independently() {
+        let srv = spawn_test_server("fleet_auto_host").await;
+
+        let grp_body = r#"{"name":"FleetRollout","permissions":["connect","heartbeat","inventory"]}"#;
+        let grp_resp = send_raw(
+            srv.http_addr,
+            &format!(
+                "POST /api/keys/groups HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                srv.session_cookie,
+                grp_body.len(),
+                grp_body
+            ),
+        );
+        assert!(grp_resp.starts_with("HTTP/1.1 201 Created\r\n"), "resp={}", grp_resp);
+        let grp_json: serde_json::Value =
+            serde_json::from_str(grp_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let group_id = grp_json["group"]["id"].as_str().unwrap().to_string();
+
+        // 1. Generate ONE reusable fleet installer with `use_hostname: true` and empty `device_name`.
+        let gen_body = serde_json::json!({
+            "group_id": group_id,
+            "use_hostname": true,
+            "label": "office-rollout",
+            "server_addr": srv.agent_addr.to_string(),
+        })
+        .to_string();
+        let gen_bytes = send_raw_bytes(
+            srv.http_addr,
+            &format!(
+                "POST /api/keys/clients/generate HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.session_cookie,
+                gen_body.len(),
+                gen_body
+            ),
+        );
+        let h_end = gen_bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8_lossy(&gen_bytes[..h_end]);
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "headers={}", headers);
+        assert!(headers.contains("tether-agent-fleet-"), "headers={}", headers);
+        let exe_bytes = &gen_bytes[h_end + 4..];
+
+        // Reusable fleet installer must NOT clutter /api/devices as a fake offline device.
+        let dev0 = send_raw(
+            srv.http_addr,
+            &format!("GET /api/devices HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n", srv.session_cookie),
+        );
+        let dev0_json: serde_json::Value =
+            serde_json::from_str(dev0.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(dev0_json["devices"].as_array().unwrap().len(), 0);
+
+        let fleet_exe = srv.temp_dir.join(if cfg!(windows) {
+            "fleet_installer.exe"
+        } else {
+            "fleet_installer"
+        });
+        fs::write(&fleet_exe, exe_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&fleet_exe, fs::Permissions::from_mode(0o755));
+        }
+
+        let pc1_home = srv.temp_dir.join("pc1_home");
+        let pc2_home = srv.temp_dir.join("pc2_home");
+        fs::create_dir_all(&pc1_home).unwrap();
+        fs::create_dir_all(&pc2_home).unwrap();
+
+        let run_pc = |exe: PathBuf, home: PathBuf, host: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                ProcessCommand::new(&exe)
+                    .arg("--once")
+                    .env("COMPUTERNAME", host)
+                    .env("HOSTNAME", host)
+                    .env("LOCALAPPDATA", &home)
+                    .env("APPDATA", &home)
+                    .env("HOME", &home)
+                    .output()
+                    .expect("spawn fleet agent")
+            })
+        };
+
+        // 2. Run the EXACT SAME binary as two different computers.
+        let out1 = run_pc(fleet_exe.clone(), pc1_home.clone(), "PC-ACCOUNTING")
+            .await
+            .unwrap();
+        assert!(
+            out1.status.success(),
+            "PC-ACCOUNTING failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out1.stdout),
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let out2 = run_pc(fleet_exe.clone(), pc2_home.clone(), "PC-RECEPTION")
+            .await
+            .unwrap();
+        assert!(
+            out2.status.success(),
+            "PC-RECEPTION failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out2.stdout),
+            String::from_utf8_lossy(&out2.stderr)
+        );
+
+        // 3. Both PCs now appear as separate devices named after their computer hostnames!
+        let dev1 = send_raw(
+            srv.http_addr,
+            &format!("GET /api/devices HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n", srv.session_cookie),
+        );
+        let dev1_json: serde_json::Value =
+            serde_json::from_str(dev1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let names: Vec<&str> = dev1_json["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert!(names.contains(&"PC-ACCOUNTING"), "names={:?}", names);
+        assert!(names.contains(&"PC-RECEPTION"), "names={:?}", names);
+        assert_eq!(names.len(), 2);
+
+        // 4. Re-running PC-ACCOUNTING reuses its saved local identity (no duplicate keys!).
+        let out1_again = run_pc(fleet_exe.clone(), pc1_home.clone(), "PC-ACCOUNTING")
+            .await
+            .unwrap();
+        assert!(out1_again.status.success());
+
+        let clients_resp = send_raw(
+            srv.http_addr,
+            &format!("GET /api/keys/clients HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n", srv.session_cookie),
+        );
+        let clients_json: serde_json::Value =
+            serde_json::from_str(clients_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let clients = clients_json["clients"].as_array().unwrap();
+        // 1 fleet installer key + 2 enrolled PC keys = 3 total.
+        assert_eq!(clients.len(), 3, "clients={}", clients_json);
+        let pc1_key_id = clients
+            .iter()
+            .find(|c| c["device_name"] == "PC-ACCOUNTING")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 5. Revoking PC-ACCOUNTING blocks it permanently (even after deleting local identity cache),
+        // while PC-RECEPTION continues connecting unaffected!
+        let rev_resp = send_raw(
+            srv.http_addr,
+            &format!(
+                "POST /api/keys/clients/{}/revoke HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Length: 0\r\n\r\n",
+                pc1_key_id, srv.session_cookie
+            ),
+        );
+        assert!(rev_resp.starts_with("HTTP/1.1 200 OK\r\n"), "rev={}", rev_resp);
+
+        let out1_revoked = run_pc(fleet_exe.clone(), pc1_home.clone(), "PC-ACCOUNTING")
+            .await
+            .unwrap();
+        assert!(!out1_revoked.status.success(), "Revoked PC-ACCOUNTING should be rejected");
+
+        // Even on a second attempt after its local identity file was removed, machine_id blocks re-enrollment!
+        let out1_reenroll = run_pc(fleet_exe.clone(), pc1_home.clone(), "PC-ACCOUNTING")
+            .await
+            .unwrap();
+        assert!(!out1_reenroll.status.success(), "Revoked machine_id must not re-enroll");
+
+        // PC-RECEPTION is completely unaffected.
+        let out2_still_ok = run_pc(fleet_exe.clone(), pc2_home.clone(), "PC-RECEPTION")
+            .await
+            .unwrap();
+        assert!(
+            out2_still_ok.status.success(),
+            "PC-RECEPTION should stay unaffected: stderr={}",
+            String::from_utf8_lossy(&out2_still_ok.stderr)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn e2e_fleet_key_ttl_cap_and_revocation_preserve_enrolled_devices() {
+        let srv = spawn_test_server("fleet_lifecycle").await;
+
+        let grp_body = r#"{"name":"FleetLifecycle","permissions":["connect","heartbeat","inventory"]}"#;
+        let grp_resp = send_raw(
+            srv.http_addr,
+            &format!(
+                "POST /api/keys/groups HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                srv.session_cookie,
+                grp_body.len(),
+                grp_body
+            ),
+        );
+        assert!(grp_resp.starts_with("HTTP/1.1 201 Created\r\n"), "resp={}", grp_resp);
+        let grp_json: serde_json::Value =
+            serde_json::from_str(grp_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let group_id = grp_json["group"]["id"].as_str().unwrap().to_string();
+
+        // 0. Reject invalid max_enrollments = 0
+        let bad_body = serde_json::json!({
+            "group_id": group_id,
+            "use_hostname": true,
+            "max_enrollments": 0,
+            "server_addr": srv.agent_addr.to_string(),
+        })
+        .to_string();
+        let bad_resp = send_raw(
+            srv.http_addr,
+            &format!(
+                "POST /api/keys/clients/generate HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                srv.session_cookie,
+                bad_body.len(),
+                bad_body
+            ),
+        );
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "bad={}", bad_resp);
+
+        let mint_fleet = |payload: serde_json::Value, filename: &str| -> (String, PathBuf) {
+            let body = payload.to_string();
+            let raw = send_raw_bytes(
+                srv.http_addr,
+                &format!(
+                    "POST /api/keys/clients/generate HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    srv.session_cookie,
+                    body.len(),
+                    body
+                ),
+            );
+            let h_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&raw[..h_end]);
+            assert!(headers.starts_with("HTTP/1.1 200 OK"), "headers={}", headers);
+            let key_id = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("X-Tether-Client-Key-Id") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("X-Tether-Client-Key-Id header");
+            let exe_path = srv.temp_dir.join(if cfg!(windows) {
+                format!("{}.exe", filename)
+            } else {
+                filename.to_string()
+            });
+            fs::write(&exe_path, &raw[h_end + 4..]).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755));
+            }
+            (key_id, exe_path)
+        };
+
+        let run_pc = |exe: PathBuf, home: PathBuf, host: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                ProcessCommand::new(&exe)
+                    .arg("--once")
+                    .env("COMPUTERNAME", host)
+                    .env("HOSTNAME", host)
+                    .env("LOCALAPPDATA", &home)
+                    .env("APPDATA", &home)
+                    .env("HOME", &home)
+                    .output()
+                    .expect("spawn fleet agent")
+            })
+        };
+
+        // 1. Fleet key A: default TTL (24h) + max_enrollments = 1
+        let (fleet_a_id, fleet_a_exe) = mint_fleet(
+            serde_json::json!({
+                "group_id": group_id,
+                "use_hostname": true,
+                "max_enrollments": 1,
+                "label": "cap-test",
+                "server_addr": srv.agent_addr.to_string(),
+            }),
+            "fleet_a",
+        );
+
+        // Fleet key B: Never expires (enrollment_ttl_hours = 0), unlimited cap
+        let (fleet_b_id, fleet_b_exe) = mint_fleet(
+            serde_json::json!({
+                "group_id": group_id,
+                "use_hostname": true,
+                "enrollment_ttl_hours": 0,
+                "label": "never-exp",
+                "server_addr": srv.agent_addr.to_string(),
+            }),
+            "fleet_b",
+        );
+
+        // Fleet key C: 1h TTL for expiration test
+        let (fleet_c_id, fleet_c_exe) = mint_fleet(
+            serde_json::json!({
+                "group_id": group_id,
+                "use_hostname": true,
+                "enrollment_ttl_hours": 1,
+                "label": "ttl-test",
+                "server_addr": srv.agent_addr.to_string(),
+            }),
+            "fleet_c",
+        );
+
+        // Verify /api/keys/clients exposes server_now_epoch, TTL defaults, and caps accurately
+        let list0 = send_raw(
+            srv.http_addr,
+            &format!("GET /api/keys/clients HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n", srv.session_cookie),
+        );
+        let list0_json: serde_json::Value =
+            serde_json::from_str(list0.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(list0_json["server_now_epoch"].as_u64().unwrap_or(0) > 1_700_000_000);
+        let clients0 = list0_json["clients"].as_array().unwrap();
+        let rec_a = clients0.iter().find(|c| c["id"] == fleet_a_id).unwrap();
+        let created_a = rec_a["created_at"].as_u64().unwrap();
+        let exp_a = rec_a["enrollment_expires_at"].as_u64().unwrap();
+        assert_eq!(exp_a, created_a + 24 * 3600);
+        assert_eq!(rec_a["max_enrollments"].as_u64(), Some(1));
+        assert_eq!(rec_a["enrolled_count"].as_u64(), Some(0));
+
+        let rec_b = clients0.iter().find(|c| c["id"] == fleet_b_id).unwrap();
+        assert!(rec_b["enrollment_expires_at"].is_null(), "rec_b={}", rec_b);
+        assert!(rec_b["max_enrollments"].is_null());
+
+        // 2. Max enrollments cap enforcement: PC-ALPHA enrolls (1/1), PC-BETA is rejected!
+        let alpha_home = srv.temp_dir.join("alpha_home");
+        let beta_home = srv.temp_dir.join("beta_home");
+        fs::create_dir_all(&alpha_home).unwrap();
+        fs::create_dir_all(&beta_home).unwrap();
+
+        let out_alpha = run_pc(fleet_a_exe.clone(), alpha_home.clone(), "PC-ALPHA")
+            .await
+            .unwrap();
+        assert!(
+            out_alpha.status.success(),
+            "PC-ALPHA should enroll: stderr={}",
+            String::from_utf8_lossy(&out_alpha.stderr)
+        );
+
+        let out_beta = run_pc(fleet_a_exe.clone(), beta_home.clone(), "PC-BETA")
+            .await
+            .unwrap();
+        assert!(
+            !out_beta.status.success(),
+            "PC-BETA must be rejected once max_enrollments (1/1) is reached"
+        );
+
+        // Verify enrolled_count == 1 and PC-ALPHA stays connected cleanly
+        let list1 = send_raw(
+            srv.http_addr,
+            &format!("GET /api/keys/clients HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n", srv.session_cookie),
+        );
+        let list1_json: serde_json::Value =
+            serde_json::from_str(list1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let rec_a_after = list1_json["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == fleet_a_id)
+            .unwrap();
+        assert_eq!(rec_a_after["enrolled_count"].as_u64(), Some(1));
+
+        let out_alpha_again = run_pc(fleet_a_exe.clone(), alpha_home.clone(), "PC-ALPHA")
+            .await
+            .unwrap();
+        assert!(out_alpha_again.status.success(), "PC-ALPHA should remain unaffected");
+
+        // 3. Expired fleet key: enroll PC-GAMMA, expire fleet_c, reject PC-DELTA, verify PC-GAMMA unaffected!
+        let gamma_home = srv.temp_dir.join("gamma_home");
+        let delta_home = srv.temp_dir.join("delta_home");
+        fs::create_dir_all(&gamma_home).unwrap();
+        fs::create_dir_all(&delta_home).unwrap();
+
+        let out_gamma = run_pc(fleet_c_exe.clone(), gamma_home.clone(), "PC-GAMMA")
+            .await
+            .unwrap();
+        assert!(out_gamma.status.success(), "PC-GAMMA should enroll before expiry");
+
+        assert!(srv
+            .state
+            .pki
+            .write()
+            .unwrap()
+            .set_enrollment_expires_at_for_test(&fleet_c_id, Some(1)));
+
+        let out_delta = run_pc(fleet_c_exe.clone(), delta_home.clone(), "PC-DELTA")
+            .await
+            .unwrap();
+        assert!(
+            !out_delta.status.success(),
+            "PC-DELTA must be rejected after fleet key C expires"
+        );
+
+        let out_gamma_after_exp = run_pc(fleet_c_exe.clone(), gamma_home.clone(), "PC-GAMMA")
+            .await
+            .unwrap();
+        assert!(
+            out_gamma_after_exp.status.success(),
+            "Already-enrolled PC-GAMMA must remain unaffected after fleet key expires: stderr={}",
+            String::from_utf8_lossy(&out_gamma_after_exp.stderr)
+        );
+
+        // 4. Revoked fleet key: enroll PC-EPSILON, revoke fleet_b, reject PC-ZETA, verify PC-EPSILON unaffected!
+        let eps_home = srv.temp_dir.join("eps_home");
+        let zeta_home = srv.temp_dir.join("zeta_home");
+        fs::create_dir_all(&eps_home).unwrap();
+        fs::create_dir_all(&zeta_home).unwrap();
+
+        let out_eps = run_pc(fleet_b_exe.clone(), eps_home.clone(), "PC-EPSILON")
+            .await
+            .unwrap();
+        assert!(out_eps.status.success(), "PC-EPSILON should enroll before revocation");
+
+        let rev_b = send_raw(
+            srv.http_addr,
+            &format!(
+                "POST /api/keys/clients/{}/revoke HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Length: 0\r\n\r\n",
+                fleet_b_id, srv.session_cookie
+            ),
+        );
+        assert!(rev_b.starts_with("HTTP/1.1 200 OK\r\n"), "rev_b={}", rev_b);
+
+        let out_zeta = run_pc(fleet_b_exe.clone(), zeta_home.clone(), "PC-ZETA")
+            .await
+            .unwrap();
+        assert!(
+            !out_zeta.status.success(),
+            "PC-ZETA must be rejected after fleet key B is revoked"
+        );
+
+        let out_eps_after_rev = run_pc(fleet_b_exe.clone(), eps_home.clone(), "PC-EPSILON")
+            .await
+            .unwrap();
+        assert!(
+            out_eps_after_rev.status.success(),
+            "Already-enrolled PC-EPSILON must remain unaffected after fleet key is revoked: stderr={}",
+            String::from_utf8_lossy(&out_eps_after_rev.stderr)
+        );
+
+        // Final check: only the 3 legitimately enrolled computers exist in /api/devices
+        let devs = send_raw(
+            srv.http_addr,
+            &format!("GET /api/devices HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n", srv.session_cookie),
+        );
+        let devs_json: serde_json::Value =
+            serde_json::from_str(devs.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let names: Vec<&str> = devs_json["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 3, "names={:?}", names);
+        assert!(names.contains(&"PC-ALPHA"));
+        assert!(names.contains(&"PC-GAMMA"));
+        assert!(names.contains(&"PC-EPSILON"));
     }
 }
