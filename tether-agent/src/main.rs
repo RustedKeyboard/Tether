@@ -1,0 +1,1306 @@
+mod clipboard;
+mod desktop;
+mod files;
+mod input;
+mod persistence;
+mod scripts;
+mod system_ops;
+mod telemetry;
+mod terminal;
+mod updater;
+
+#[cfg(feature = "desktop")]
+use desktop::capture_primary_thumbnail_jpeg;
+use desktop::{start_desktop_capture, ActiveDesktop, DesktopParams};
+use files::FileTransferManager;
+use input::InputInjector;
+use tether_common::{
+    extract_and_verify_config, pem_to_private_key_der, pem_to_single_cert_der, read_frame,
+    sha256_hex, write_frame, ClientMessage, DesktopCodec, FrameType, MonitorInfo, ServerMessage,
+    StampedClientConfig, WireFrame,
+};
+#[allow(deprecated)]
+use rustls::crypto::ring::default_provider;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use terminal::TerminalManager;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Notify};
+use tokio::time;
+use tokio_rustls::TlsConnector;
+
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+enum RunMode {
+    Info,
+    Once,
+    Install,
+    Uninstall,
+    Status,
+    Daemon {
+        background: bool,
+        cleanup_old: Option<std::path::PathBuf>,
+    },
+}
+
+fn parse_run_mode() -> Result<RunMode, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return Ok(RunMode::Daemon {
+            background: false,
+            cleanup_old: None,
+        });
+    }
+    if args.len() == 1 {
+        match args[0].as_str() {
+            "--info" => return Ok(RunMode::Info),
+            "--once" => return Ok(RunMode::Once),
+            "--install" => return Ok(RunMode::Install),
+            "--uninstall" => return Ok(RunMode::Uninstall),
+            "--status" => return Ok(RunMode::Status),
+            "--background" => {
+                return Ok(RunMode::Daemon {
+                    background: true,
+                    cleanup_old: None,
+                })
+            }
+            "-h" | "--help" => {
+                println!(
+                    "tether-agent v{}\n\n\
+                     This agent binary is cryptographically bound to its issuing Tether server.\n\
+                     Server address and CA pinning are baked into the executable and cannot be overridden.\n\n\
+                     Options:\n\
+                       --info        Display embedded server/group/key identity without connecting\n\
+                       --once        Connect, complete mTLS handshake + heartbeat once, then exit\n\
+                       --install     Install OS auto-start persistence (copies binary & registers task/service)\n\
+                       --uninstall   Remove OS auto-start persistence and installed copy\n\
+                       --status      Show whether OS auto-start persistence is installed\n\
+                       --background  Run detached with no console window on Windows\n\
+                       --help        Show this help message",
+                    AGENT_VERSION
+                );
+                std::process::exit(0);
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported argument '{}'. Server address and keys cannot be overridden via CLI.",
+                    other
+                ));
+            }
+        }
+    }
+
+    // Allow internal self-update restart combinations: `--cleanup-old <path>` + optional `--background`.
+    let mut background = false;
+    let mut cleanup_old: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--background" => {
+                background = true;
+                i += 1;
+            }
+            "--cleanup-old" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--cleanup-old requires a file path".to_string())?;
+                cleanup_old = Some(std::path::PathBuf::from(p));
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported argument '{}'. Run with --help for supported flags.",
+                    other
+                ));
+            }
+        }
+    }
+    Ok(RunMode::Daemon {
+        background,
+        cleanup_old,
+    })
+}
+
+fn detect_build_target_id() -> &'static str {
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        "windows-arm64"
+    } else if cfg!(all(windows, target_arch = "x86")) {
+        "windows-x86"
+    } else if cfg!(windows) {
+        "windows-x64"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "macos-x64"
+    } else if cfg!(target_os = "macos") {
+        "macos-arm64"
+    } else if cfg!(target_os = "freebsd") {
+        "freebsd-x64"
+    } else if cfg!(all(target_os = "linux", target_arch = "arm")) {
+        "linux-armv7-musl"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")) {
+        "linux-arm64-musl"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64", feature = "desktop")) {
+        "linux-arm64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-arm64-headless"
+    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
+        "linux-x64-musl"
+    } else if cfg!(feature = "desktop") {
+        "linux-x64"
+    } else {
+        "linux-x64-headless"
+    }
+}
+
+fn load_self_config() -> Result<StampedClientConfig, String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Failed to locate current executable: {}", e))?;
+    let exe_bytes =
+        std::fs::read(&exe_path).map_err(|e| format!("Failed to read executable bytes: {}", e))?;
+    extract_and_verify_config(&exe_bytes)
+}
+
+fn build_tls_client_config(config: &StampedClientConfig) -> Result<Arc<ClientConfig>, String> {
+    let ca_cert = pem_to_single_cert_der(&config.ca_cert_pem)?;
+    let client_cert = pem_to_single_cert_der(&config.client_cert_pem)?;
+    let client_key = pem_to_private_key_der(&config.client_key_pem)?;
+
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(ca_cert)
+        .map_err(|e| format!("Failed to load pinned server CA certificate: {}", e))?;
+
+    #[allow(deprecated)]
+    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("Failed to configure TLS 1.3: {}", e))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client_cert], client_key)
+        .map_err(|e| format!("Failed to configure client mTLS identity: {}", e))?;
+
+    Ok(Arc::new(tls_cfg))
+}
+
+fn detect_hostname() -> String {
+    if let Ok(h) = std::env::var("COMPUTERNAME") {
+        if !h.trim().is_empty() {
+            return h.trim().to_string();
+        }
+    }
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.trim().is_empty() {
+            return h.trim().to_string();
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown-host".to_string()
+}
+
+enum SessionOutcome {
+    CompletedOnce,
+    Revoked(String),
+    UpdatedRestart,
+    Disconnected(String),
+}
+
+async fn run_session(
+    config: &StampedClientConfig,
+    connect_addr: &str,
+    tls_cfg: Arc<ClientConfig>,
+    start_instant: Instant,
+    once: bool,
+    background: bool,
+) -> SessionOutcome {
+    let tcp = match time::timeout(Duration::from_secs(10), TcpStream::connect(connect_addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return SessionOutcome::Disconnected(format!(
+                "TCP connect to {} failed: {}",
+                connect_addr, e
+            ))
+        }
+        Err(_) => {
+            return SessionOutcome::Disconnected(format!(
+                "TCP connect to {} timed out",
+                connect_addr
+            ))
+        }
+    };
+
+    let _ = tcp.set_nodelay(true);
+
+    let server_name = match ServerName::try_from(config.server_sni.clone()) {
+        Ok(n) => n,
+        Err(e) => {
+            return SessionOutcome::Disconnected(format!(
+                "Invalid stamped server SNI '{}': {}",
+                config.server_sni, e
+            ))
+        }
+    };
+
+    let connector = TlsConnector::from(tls_cfg);
+    let tls_stream = match time::timeout(
+        Duration::from_secs(10),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return SessionOutcome::Disconnected(format!(
+                "mTLS handshake rejected/failed (server identity mismatch or client key refused): {}",
+                e
+            ))
+        }
+        Err(_) => {
+            return SessionOutcome::Disconnected("mTLS handshake timed out".to_string());
+        }
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(tls_stream);
+
+    // Send Hello frame immediately after mTLS 1.3 handshake succeeds.
+    let hello = ClientMessage::Hello {
+        hostname: detect_hostname(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        agent_version: AGENT_VERSION.to_string(),
+        desktop_codec: config.desktop_codec,
+        persistence_installed: persistence::is_installed(&config.client_key_id),
+        target_id: Some(detect_build_target_id().to_string()),
+    };
+    let hello_frame = match WireFrame::control(&hello) {
+        Ok(f) => f,
+        Err(e) => return SessionOutcome::Disconnected(e),
+    };
+    if let Err(e) = write_frame(&mut writer, &hello_frame).await {
+        return SessionOutcome::Disconnected(format!("Failed to send hello: {}", e));
+    }
+
+    let (heartbeat_interval_secs, initial_thumb_interval_secs) =
+        match time::timeout(Duration::from_secs(10), read_frame(&mut reader)).await {
+            Ok(Ok(Some(frame))) if frame.frame_type == FrameType::ControlJson => {
+                match serde_json::from_slice::<ServerMessage>(&frame.payload) {
+                    Ok(ServerMessage::Welcome {
+                        client_key_id,
+                        group_name,
+                        heartbeat_interval_secs,
+                        thumbnail_interval_secs,
+                        ..
+                    }) => {
+                        println!(
+                            "Authenticated with server {} (group='{}', key='{}', codec='{}', heartbeat={}s, thumb={}s)",
+                            connect_addr,
+                            group_name,
+                            client_key_id,
+                            config.desktop_codec.as_str(),
+                            heartbeat_interval_secs,
+                            thumbnail_interval_secs
+                        );
+                        (
+                            heartbeat_interval_secs.clamp(2, 120),
+                            if thumbnail_interval_secs == 0 {
+                                0
+                            } else {
+                                thumbnail_interval_secs.clamp(2, 300)
+                            },
+                        )
+                    }
+                    Ok(ServerMessage::Revoked { reason }) => {
+                        return SessionOutcome::Revoked(reason);
+                    }
+                    Ok(other) => {
+                        return SessionOutcome::Disconnected(format!(
+                            "Unexpected initial server message: {:?}",
+                            other
+                        ));
+                    }
+                    Err(e) => {
+                        return SessionOutcome::Disconnected(format!(
+                            "Malformed server welcome: {}",
+                            e
+                        ));
+                    }
+                }
+            }
+            Ok(Ok(Some(_))) => {
+                return SessionOutcome::Disconnected(
+                    "Unexpected binary frame before welcome".to_string(),
+                );
+            }
+            Ok(Ok(None)) => {
+                return SessionOutcome::Disconnected(
+                    "Server closed connection after handshake (key may be revoked/unknown)"
+                        .to_string(),
+                );
+            }
+            Ok(Err(e)) => {
+                return SessionOutcome::Disconnected(format!(
+                    "Server closed connection after handshake: {}",
+                    e
+                ));
+            }
+            Err(_) => {
+                return SessionOutcome::Disconnected(
+                    "Timed out waiting for server welcome".to_string(),
+                );
+            }
+        };
+
+    if once {
+        let telem = tokio::task::spawn_blocking(|| {
+            let mut c = telemetry::TelemetryCollector::new();
+            c.sample()
+        })
+        .await
+        .ok();
+        let hb = ClientMessage::Heartbeat {
+            uptime_secs: start_instant.elapsed().as_secs(),
+            telemetry: telem,
+        };
+        if let Ok(f) = WireFrame::control(&hb) {
+            if let Err(e) = write_frame(&mut writer, &f).await {
+                return SessionOutcome::Disconnected(e);
+            }
+        }
+        return match time::timeout(Duration::from_secs(10), read_frame(&mut reader)).await {
+            Ok(Ok(Some(frame))) if frame.frame_type == FrameType::ControlJson => {
+                match serde_json::from_slice::<ServerMessage>(&frame.payload) {
+                    Ok(ServerMessage::HeartbeatAck { .. }) => SessionOutcome::CompletedOnce,
+                    Ok(ServerMessage::Revoked { reason }) => SessionOutcome::Revoked(reason),
+                    Ok(other) => SessionOutcome::Disconnected(format!(
+                        "Unexpected heartbeat response: {:?}",
+                        other
+                    )),
+                    Err(e) => SessionOutcome::Disconnected(format!("Bad ack JSON: {}", e)),
+                }
+            }
+            Ok(Ok(None)) => SessionOutcome::Disconnected("Server closed connection".to_string()),
+            Ok(Ok(Some(_))) => {
+                SessionOutcome::Disconnected("Unexpected frame during --once".to_string())
+            }
+            Ok(Err(e)) => SessionOutcome::Disconnected(e),
+            Err(_) => SessionOutcome::Disconnected("Timed out waiting for heartbeat ack".to_string()),
+        };
+    }
+
+    // Spawn dedicated writer task with high-priority (control/terminal/file/heartbeat)
+    // and low-priority (droppable desktop video) queues so input & terminal never stall.
+    let (high_tx, mut high_rx) = mpsc::channel::<WireFrame>(256);
+    let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(8);
+
+    let writer_handle = tokio::spawn(async move {
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                maybe_high = high_rx.recv() => {
+                    match maybe_high {
+                        Some(f) => f,
+                        None => break,
+                    }
+                }
+                maybe_video = video_rx.recv() => {
+                    match maybe_video {
+                        Some(f) => f,
+                        None => continue,
+                    }
+                }
+            };
+            if write_frame(&mut writer, &next_frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Heartbeat + system telemetry sender task (fires immediately after connect, then every interval)
+    let hb_tx = high_tx.clone();
+    let hb_handle = tokio::spawn(async move {
+        let collector = Arc::new(Mutex::new(telemetry::TelemetryCollector::new()));
+        let mut interval = time::interval(Duration::from_secs(heartbeat_interval_secs));
+        loop {
+            interval.tick().await;
+            let coll_clone = Arc::clone(&collector);
+            let telem = tokio::task::spawn_blocking(move || {
+                coll_clone.lock().ok().map(|mut c| c.sample())
+            })
+            .await
+            .ok()
+            .flatten();
+            let hb = ClientMessage::Heartbeat {
+                uptime_secs: start_instant.elapsed().as_secs(),
+                telemetry: telem,
+            };
+            if let Ok(f) = WireFrame::control(&hb) {
+                if hb_tx.send(f).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Background JPEG thumbnail capture task (refreshes at server-configured interval)
+    let thumb_interval = Arc::new(AtomicU64::new(initial_thumb_interval_secs));
+    let thumb_notify = Arc::new(Notify::new());
+    #[cfg(feature = "desktop")]
+    let thumb_handle = {
+        let thumb_interval_task = Arc::clone(&thumb_interval);
+        let thumb_notify_task = Arc::clone(&thumb_notify);
+        let thumb_video_tx = video_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let secs = thumb_interval_task.load(Ordering::SeqCst);
+                if secs == 0 {
+                    thumb_notify_task.notified().await;
+                    continue;
+                }
+                let captured =
+                    tokio::task::spawn_blocking(|| capture_primary_thumbnail_jpeg(480, 62))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok());
+                if let Some(jpeg_bytes) = captured {
+                    let frame = WireFrame {
+                        frame_type: FrameType::Thumbnail,
+                        payload: jpeg_bytes,
+                    };
+                    if thumb_video_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                let wait_secs = thumb_interval_task.load(Ordering::SeqCst);
+                if wait_secs == 0 {
+                    continue;
+                }
+                tokio::select! {
+                    _ = time::sleep(Duration::from_secs(wait_secs.clamp(2, 300))) => {}
+                    _ = thumb_notify_task.notified() => {}
+                }
+            }
+        })
+    };
+    #[cfg(not(feature = "desktop"))]
+    let thumb_handle = tokio::spawn(async {});
+
+    let active_monitor_bounds: Arc<Mutex<Option<MonitorInfo>>> = Arc::new(Mutex::new(None));
+    let mut active_desktop: Option<ActiveDesktop> = None;
+    let mut input_injector: Option<InputInjector> = None;
+    let mut file_mgr = FileTransferManager::new();
+    let mut term_mgr = TerminalManager::new();
+    let mut agent_updater = updater::AgentUpdater::new();
+
+    let outcome = loop {
+        match read_frame(&mut reader).await {
+            Ok(Some(frame)) => match frame.frame_type {
+                FrameType::ControlJson => {
+                    let msg: ServerMessage = match serde_json::from_slice(&frame.payload) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    match msg {
+                        ServerMessage::Revoked { reason } => {
+                            break SessionOutcome::Revoked(reason);
+                        }
+                        ServerMessage::ThumbnailConfig { interval_secs } => {
+                            let clamped = if interval_secs == 0 {
+                                0
+                            } else {
+                                interval_secs.clamp(2, 300)
+                            };
+                            thumb_interval.store(clamped, Ordering::SeqCst);
+                            thumb_notify.notify_one();
+                        }
+                        ServerMessage::SetPersistence { enabled } => {
+                            let res = if enabled {
+                                persistence::install_self(&config.client_key_id, &config.device_name)
+                            } else {
+                                persistence::uninstall_self(&config.client_key_id)
+                            };
+                            let (installed, detail) = match res {
+                                Ok(msg) => (persistence::is_installed(&config.client_key_id), msg),
+                                Err(err) => (
+                                    persistence::is_installed(&config.client_key_id),
+                                    format!("Error: {}", err),
+                                ),
+                            };
+                            if let Ok(f) = WireFrame::control(&ClientMessage::PersistenceStatus {
+                                installed,
+                                detail,
+                            }) {
+                                let _ = high_tx.send(f).await;
+                            }
+                        }
+                        ServerMessage::HeartbeatAck { .. }
+                        | ServerMessage::Welcome { .. }
+                        | ServerMessage::Error { .. } => {}
+                        ServerMessage::DesktopStart {
+                            session_id,
+                            monitor_index,
+                            codec,
+                            quality,
+                            fps,
+                        } => {
+                            if let Some(prev) = active_desktop.take() {
+                                prev.stop();
+                            }
+                            if input_injector.is_none() {
+                                input_injector =
+                                    Some(InputInjector::spawn(Arc::clone(&active_monitor_bounds)));
+                            }
+                            let chosen_codec = match codec {
+                                DesktopCodec::Auto => match config.desktop_codec {
+                                    DesktopCodec::H264 => DesktopCodec::H264,
+                                    _ => DesktopCodec::JpegTiles,
+                                },
+                                other => other,
+                            };
+                            let params = DesktopParams {
+                                monitor_index,
+                                codec: chosen_codec,
+                                quality: quality.clamp(30, 95),
+                                fps: fps.clamp(2, 30),
+                                force_keyframe: true,
+                            };
+                            active_desktop = Some(start_desktop_capture(
+                                session_id,
+                                params,
+                                high_tx.clone(),
+                                video_tx.clone(),
+                                Arc::clone(&active_monitor_bounds),
+                            ));
+                        }
+                        ServerMessage::DesktopUpdate {
+                            session_id,
+                            monitor_index,
+                            codec,
+                            quality,
+                            fps,
+                        } => {
+                            if let Some(ref d) = active_desktop {
+                                if d.session_id == session_id {
+                                    d.update(monitor_index, codec, quality, fps);
+                                }
+                            }
+                        }
+                        ServerMessage::DesktopRequestKeyframe { session_id } => {
+                            if let Some(ref d) = active_desktop {
+                                if d.session_id == session_id {
+                                    d.request_keyframe();
+                                }
+                            }
+                        }
+                        ServerMessage::DesktopStop { session_id } => {
+                            if active_desktop
+                                .as_ref()
+                                .map(|d| d.session_id == session_id)
+                                .unwrap_or(false)
+                            {
+                                if let Some(prev) = active_desktop.take() {
+                                    prev.stop();
+                                }
+                            }
+                        }
+                        ServerMessage::DesktopListMonitors { session_id } => {
+                            let tx = high_tx.clone();
+                            let default_codec = config.desktop_codec;
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(desktop::enumerate_monitors)
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("Monitor scan failed: {}", e)));
+                                let msg = match res {
+                                    Ok(monitors) => ClientMessage::DesktopMonitors {
+                                        session_id,
+                                        monitors,
+                                        active_monitor: 0,
+                                        active_codec: default_codec,
+                                    },
+                                    Err(e) => ClientMessage::DesktopError {
+                                        session_id,
+                                        error: e,
+                                    },
+                                };
+                                if let Ok(f) = WireFrame::control(&msg) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::ClipboardGet { req_id } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(clipboard::get_clipboard_text)
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("Clipboard task failed: {}", e)));
+                                let msg = match res {
+                                    Ok(text) => ClientMessage::ClipboardData {
+                                        req_id,
+                                        text,
+                                        error: None,
+                                    },
+                                    Err(e) => ClientMessage::ClipboardData {
+                                        req_id,
+                                        text: String::new(),
+                                        error: Some(e),
+                                    },
+                                };
+                                if let Ok(f) = WireFrame::control(&msg) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::ClipboardSet { req_id, text } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    clipboard::set_clipboard_text(&text)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Clipboard task failed: {}", e)));
+                                let msg = match res {
+                                    Ok(()) => ClientMessage::ClipboardData {
+                                        req_id,
+                                        text: String::new(),
+                                        error: None,
+                                    },
+                                    Err(e) => ClientMessage::ClipboardData {
+                                        req_id,
+                                        text: String::new(),
+                                        error: Some(e),
+                                    },
+                                };
+                                if let Ok(f) = WireFrame::control(&msg) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::InputEvent { session_id, event } => {
+                            if active_desktop
+                                .as_ref()
+                                .map(|d| d.session_id == session_id)
+                                .unwrap_or(false)
+                            {
+                                if let Some(ref inj) = input_injector {
+                                    inj.inject(event);
+                                }
+                            }
+                        }
+                        ServerMessage::FsListDrives { req_id } => {
+                            let (drives, shortcuts) = file_mgr.list_drives();
+                            if let Ok(f) = WireFrame::control(&ClientMessage::FsDrivesResult {
+                                req_id,
+                                drives,
+                                shortcuts,
+                            }) {
+                                let _ = high_tx.send(f).await;
+                            }
+                        }
+                        ServerMessage::FsListDir { req_id, path } => {
+                            let resp = match file_mgr.list_dir(&path) {
+                                Ok((resolved, entries)) => ClientMessage::FsDirResult {
+                                    req_id,
+                                    path: resolved,
+                                    entries,
+                                    error: None,
+                                },
+                                Err(e) => ClientMessage::FsDirResult {
+                                    req_id,
+                                    path,
+                                    entries: Vec::new(),
+                                    error: Some(e),
+                                },
+                            };
+                            if let Ok(f) = WireFrame::control(&resp) {
+                                let _ = high_tx.send(f).await;
+                            }
+                        }
+                        ServerMessage::FsMkdir { req_id, path } => {
+                            let res = file_mgr.mkdir(&path);
+                            send_fs_op_result(&high_tx, req_id, res).await;
+                        }
+                        ServerMessage::FsRename { req_id, from, to } => {
+                            let res = file_mgr.rename(&from, &to);
+                            send_fs_op_result(&high_tx, req_id, res).await;
+                        }
+                        ServerMessage::FsDelete {
+                            req_id,
+                            path,
+                            recursive,
+                        } => {
+                            let res = file_mgr.delete(&path, recursive);
+                            send_fs_op_result(&high_tx, req_id, res).await;
+                        }
+                        ServerMessage::FsDownloadStart { transfer_id, path } => {
+                            file_mgr.start_download(transfer_id, path, high_tx.clone());
+                        }
+                        ServerMessage::FsUploadStart {
+                            transfer_id,
+                            dir,
+                            filename,
+                            total_size,
+                        } => {
+                            if let Err(e) =
+                                file_mgr.start_upload(transfer_id, &dir, &filename, total_size)
+                            {
+                                if let Ok(f) = WireFrame::control(&ClientMessage::FsTransferError {
+                                    transfer_id,
+                                    error: e,
+                                }) {
+                                    let _ = high_tx.send(f).await;
+                                }
+                            }
+                        }
+                        ServerMessage::FsTransferCancel { transfer_id } => {
+                            file_mgr.cancel(transfer_id);
+                        }
+                        ServerMessage::TermOpen {
+                            session_id,
+                            shell,
+                            cols,
+                            rows,
+                        } => match term_mgr.open(session_id, shell, cols, rows, high_tx.clone()) {
+                            Ok(actual_shell) => {
+                                if let Ok(f) = WireFrame::control(&ClientMessage::TermOpened {
+                                    session_id,
+                                    shell: actual_shell,
+                                }) {
+                                    let _ = high_tx.send(f).await;
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(f) = WireFrame::control(&ClientMessage::TermError {
+                                    session_id,
+                                    error: e,
+                                }) {
+                                    let _ = high_tx.send(f).await;
+                                }
+                            }
+                        },
+                        ServerMessage::TermResize {
+                            session_id,
+                            cols,
+                            rows,
+                        } => {
+                            let _ = term_mgr.resize(session_id, cols, rows);
+                        }
+                        ServerMessage::TermClose { session_id } => {
+                            term_mgr.close(session_id);
+                        }
+                        ServerMessage::ProcList { req_id } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let procs =
+                                    tokio::task::spawn_blocking(system_ops::list_processes)
+                                        .await
+                                        .unwrap_or_default();
+                                if let Ok(f) = WireFrame::control(&ClientMessage::ProcListResult {
+                                    req_id,
+                                    processes: procs,
+                                    error: None,
+                                }) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::ProcKill { req_id, pid } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    system_ops::kill_process(pid)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Task join error: {}", e)));
+                                let (ok, detail) = match res {
+                                    Ok(d) => (true, d),
+                                    Err(e) => (false, e),
+                                };
+                                if let Ok(f) = WireFrame::control(&ClientMessage::SystemOpResult {
+                                    req_id,
+                                    ok,
+                                    detail,
+                                }) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::SvcList { req_id } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(system_ops::list_services)
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("Task join error: {}", e)));
+                                let msg = match res {
+                                    Ok(services) => ClientMessage::SvcListResult {
+                                        req_id,
+                                        services,
+                                        error: None,
+                                    },
+                                    Err(e) => ClientMessage::SvcListResult {
+                                        req_id,
+                                        services: Vec::new(),
+                                        error: Some(e),
+                                    },
+                                };
+                                if let Ok(f) = WireFrame::control(&msg) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::SvcAction {
+                            req_id,
+                            name,
+                            action,
+                        } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    system_ops::control_service(&name, action)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Task join error: {}", e)));
+                                let (ok, detail) = match res {
+                                    Ok(d) => (true, d),
+                                    Err(e) => (false, e),
+                                };
+                                if let Ok(f) = WireFrame::control(&ClientMessage::SystemOpResult {
+                                    req_id,
+                                    ok,
+                                    detail,
+                                }) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::PowerAction { req_id, action } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    system_ops::execute_power_action(action)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Task join error: {}", e)));
+                                let (ok, detail) = match res {
+                                    Ok(d) => (true, d),
+                                    Err(e) => (false, e),
+                                };
+                                if let Ok(f) = WireFrame::control(&ClientMessage::SystemOpResult {
+                                    req_id,
+                                    ok,
+                                    detail,
+                                }) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::RunScript {
+                            job_id,
+                            shell,
+                            script,
+                            timeout_secs,
+                        } => {
+                            let tx = high_tx.clone();
+                            tokio::spawn(async move {
+                                let out = tokio::task::spawn_blocking(move || {
+                                    scripts::execute_script_blocking(shell, &script, timeout_secs)
+                                })
+                                .await
+                                .unwrap_or_else(|e| scripts::ScriptExecOutput {
+                                    exit_code: None,
+                                    stdout: String::new(),
+                                    stderr: format!("Script execution task failed: {}", e),
+                                    duration_ms: 0,
+                                    timed_out: false,
+                                });
+                                if let Ok(f) = WireFrame::control(&ClientMessage::ScriptResult {
+                                    job_id,
+                                    exit_code: out.exit_code,
+                                    stdout: out.stdout,
+                                    stderr: out.stderr,
+                                    duration_ms: out.duration_ms,
+                                    timed_out: out.timed_out,
+                                }) {
+                                    let _ = tx.send(f).await;
+                                }
+                            });
+                        }
+                        ServerMessage::AgentUpdateStart {
+                            update_id,
+                            target_version,
+                            total_size,
+                            sha256,
+                        } => {
+                            let msg = match agent_updater.start(
+                                update_id,
+                                target_version.clone(),
+                                total_size,
+                                sha256,
+                            ) {
+                                Ok(()) => ClientMessage::AgentUpdateStatus {
+                                    update_id,
+                                    stage: "downloading".to_string(),
+                                    ok: true,
+                                    detail: format!(
+                                        "Receiving agent v{} ({} bytes)",
+                                        target_version, total_size
+                                    ),
+                                },
+                                Err(e) => ClientMessage::AgentUpdateStatus {
+                                    update_id,
+                                    stage: "error".to_string(),
+                                    ok: false,
+                                    detail: e,
+                                },
+                            };
+                            if let Ok(f) = WireFrame::control(&msg) {
+                                let _ = high_tx.send(f).await;
+                            }
+                        }
+                    }
+                }
+                FrameType::UpdateChunk => {
+                    if let Ok((update_id, _seq, flags, bytes)) =
+                        WireFrame::parse_update_chunk(&frame.payload)
+                    {
+                        match agent_updater.handle_chunk(update_id, flags, bytes, config) {
+                            Ok(Some((uid, staged_path, target_ver))) => {
+                                if let Ok(f) =
+                                    WireFrame::control(&ClientMessage::AgentUpdateStatus {
+                                        update_id: uid,
+                                        stage: "applying".to_string(),
+                                        ok: true,
+                                        detail: format!(
+                                            "Verified signature & SHA-256 for v{}; applying swap",
+                                            target_ver
+                                        ),
+                                    })
+                                {
+                                    let _ = high_tx.send(f).await;
+                                }
+                                match updater::apply_and_spawn_update(
+                                    &staged_path,
+                                    &config.client_key_id,
+                                    background,
+                                ) {
+                                    Ok(()) => {
+                                        if let Ok(f) = WireFrame::control(
+                                            &ClientMessage::AgentUpdateStatus {
+                                                update_id: uid,
+                                                stage: "restarting".to_string(),
+                                                ok: true,
+                                                detail: format!(
+                                                    "Spawned updated agent v{}; exiting old process",
+                                                    target_ver
+                                                ),
+                                            },
+                                        ) {
+                                            let _ = high_tx.send(f).await;
+                                        }
+                                        time::sleep(Duration::from_millis(250)).await;
+                                        break SessionOutcome::UpdatedRestart;
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(&staged_path);
+                                        if let Ok(f) = WireFrame::control(
+                                            &ClientMessage::AgentUpdateStatus {
+                                                update_id: uid,
+                                                stage: "error".to_string(),
+                                                ok: false,
+                                                detail: e,
+                                            },
+                                        ) {
+                                            let _ = high_tx.send(f).await;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                if let Ok(f) =
+                                    WireFrame::control(&ClientMessage::AgentUpdateStatus {
+                                        update_id,
+                                        stage: "error".to_string(),
+                                        ok: false,
+                                        detail: e,
+                                    })
+                                {
+                                    let _ = high_tx.send(f).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                FrameType::TerminalData => {
+                    if let Ok((session_id, bytes)) = WireFrame::parse_terminal_data(&frame.payload)
+                    {
+                        let _ = term_mgr.write_input(session_id, bytes);
+                    }
+                }
+                FrameType::FileChunk => {
+                    if let Ok((transfer_id, _seq, flags, bytes)) =
+                        WireFrame::parse_file_chunk(&frame.payload)
+                    {
+                        match file_mgr.handle_upload_chunk(transfer_id, flags, bytes) {
+                            Ok(Some((written, sha256))) => {
+                                if let Ok(f) =
+                                    WireFrame::control(&ClientMessage::FsTransferComplete {
+                                        transfer_id,
+                                        bytes: written,
+                                        sha256,
+                                    })
+                                {
+                                    let _ = high_tx.send(f).await;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                if let Ok(f) = WireFrame::control(&ClientMessage::FsTransferError {
+                                    transfer_id,
+                                    error: e,
+                                }) {
+                                    let _ = high_tx.send(f).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                FrameType::DesktopFrame | FrameType::Thumbnail => {}
+            },
+            Ok(None) => break SessionOutcome::Disconnected("Server closed connection".to_string()),
+            Err(e) => break SessionOutcome::Disconnected(e),
+        }
+    };
+
+    if let Some(d) = active_desktop.take() {
+        d.stop();
+    }
+    term_mgr.close_all();
+    file_mgr.cancel_all();
+    hb_handle.abort();
+    thumb_handle.abort();
+    drop(high_tx);
+    drop(video_tx);
+    let _ = writer_handle.await;
+
+    outcome
+}
+
+async fn send_fs_op_result(tx: &mpsc::Sender<WireFrame>, req_id: u32, res: Result<(), String>) {
+    let msg = match res {
+        Ok(()) => ClientMessage::FsOpResult {
+            req_id,
+            ok: true,
+            error: None,
+        },
+        Err(e) => ClientMessage::FsOpResult {
+            req_id,
+            ok: false,
+            error: Some(e),
+        },
+    };
+    if let Ok(f) = WireFrame::control(&msg) {
+        let _ = tx.send(f).await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let mode = match parse_run_mode() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let config = match load_self_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Fatal: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let ca_fingerprint = pem_to_single_cert_der(&config.ca_cert_pem)
+        .map(|d| sha256_hex(d.as_ref()))
+        .unwrap_or_else(|_| "invalid".to_string());
+    let client_fingerprint = pem_to_single_cert_der(&config.client_cert_pem)
+        .map(|d| sha256_hex(d.as_ref()))
+        .unwrap_or_else(|_| "invalid".to_string());
+
+    if matches!(mode, RunMode::Info) {
+        println!("Tether Agent Agent v{}", AGENT_VERSION);
+        println!("  Device Name:       {}", config.device_name);
+        println!("  Key Label:         {}", config.label);
+        println!("  Client Key ID:     {}", config.client_key_id);
+        println!("  Key Group:         {} ({})", config.group_name, config.group_id);
+        println!("  Desktop Codec:     {}", config.desktop_codec.as_str());
+        println!("  Auto-Persist:      {}", config.auto_persist);
+        println!(
+            "  Persistence State: {}",
+            if persistence::is_installed(&config.client_key_id) {
+                "installed"
+            } else {
+                "not installed"
+            }
+        );
+        println!("  Pinned Server:     {}", config.server_addr);
+        if let Some(ref fb) = config.fallback_server_addr {
+            println!("  Fallback Server:   {}", fb);
+        }
+        println!("  Pinned Server SNI: {}", config.server_sni);
+        println!("  Server CA SHA-256: {}", ca_fingerprint);
+        println!("  Client Cert SHA256:{}", client_fingerprint);
+        return;
+    }
+
+    if matches!(mode, RunMode::Install) {
+        match persistence::install_self(&config.client_key_id, &config.device_name) {
+            Ok(msg) => {
+                println!("{}", msg);
+                return;
+            }
+            Err(e) => {
+                eprintln!("Persistence install failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if matches!(mode, RunMode::Uninstall) {
+        match persistence::uninstall_self(&config.client_key_id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                return;
+            }
+            Err(e) => {
+                eprintln!("Persistence uninstall failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if matches!(mode, RunMode::Status) {
+        let installed = persistence::is_installed(&config.client_key_id);
+        let name = persistence::task_or_unit_name(&config.client_key_id);
+        let path = persistence::install_target_path(&config.client_key_id)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        println!("Persistence: {}", if installed { "installed" } else { "not installed" });
+        println!("Task/Unit:   {}", name);
+        println!("Install Path:{}", path);
+        return;
+    }
+
+    let is_background = matches!(mode, RunMode::Daemon { background: true, .. });
+    if let RunMode::Daemon {
+        cleanup_old: Some(ref old_path),
+        ..
+    } = mode
+    {
+        let p = old_path.clone();
+        std::thread::spawn(move || updater::cleanup_old_binary(&p));
+    }
+    if is_background {
+        persistence::detach_console_if_windows();
+    }
+
+    if matches!(mode, RunMode::Daemon { .. })
+        && config.auto_persist
+        && !persistence::is_installed(&config.client_key_id)
+    {
+        match persistence::install_self(&config.client_key_id, &config.device_name) {
+            Ok(msg) => println!("Auto-installed persistence: {}", msg),
+            Err(e) => eprintln!("Warning: auto-install persistence failed: {}", e),
+        }
+    }
+
+    let tls_cfg = match build_tls_client_config(&config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Fatal TLS configuration error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "Tether Agent v{} starting (device='{}', group='{}', key='{}', codec='{}', server='{}')",
+        AGENT_VERSION,
+        config.device_name,
+        config.group_name,
+        config.client_key_id,
+        config.desktop_codec.as_str(),
+        config.server_addr
+    );
+
+    let mut endpoints = vec![config.server_addr.clone()];
+    if let Some(ref fb) = config.fallback_server_addr {
+        let trimmed = fb.trim();
+        if !trimmed.is_empty() && trimmed != config.server_addr {
+            endpoints.push(trimmed.to_string());
+        }
+    }
+
+    let start = Instant::now();
+    if matches!(mode, RunMode::Once) {
+        let mut last_err = String::new();
+        for addr in &endpoints {
+            match run_session(&config, addr, Arc::clone(&tls_cfg), start, true, false).await {
+                SessionOutcome::CompletedOnce => {
+                    println!("Single mTLS session and heartbeat succeeded via {}.", addr);
+                    return;
+                }
+                SessionOutcome::UpdatedRestart => return,
+                SessionOutcome::Revoked(reason) => {
+                    eprintln!("Client key revoked by server: {}", reason);
+                    std::process::exit(2);
+                }
+                SessionOutcome::Disconnected(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        eprintln!("Connection failed: {}", last_err);
+        std::process::exit(1);
+    }
+
+    let mut backoff_secs = 2u64;
+    let mut ep_idx = 0usize;
+    loop {
+        let session_started = Instant::now();
+        let addr = &endpoints[ep_idx % endpoints.len()];
+        match run_session(&config, addr, Arc::clone(&tls_cfg), start, false, is_background).await {
+            SessionOutcome::CompletedOnce | SessionOutcome::UpdatedRestart => return,
+            SessionOutcome::Revoked(reason) => {
+                eprintln!(
+                    "Client key '{}' was revoked by server: {}. Cleaning up persistence and stopping agent.",
+                    config.client_key_id, reason
+                );
+                let _ = persistence::uninstall_self(&config.client_key_id);
+                std::process::exit(2);
+            }
+            SessionOutcome::Disconnected(err) => {
+                if session_started.elapsed() > Duration::from_secs(30) {
+                    backoff_secs = 2;
+                }
+                if endpoints.len() > 1 {
+                    ep_idx = (ep_idx + 1) % endpoints.len();
+                    let next_addr = &endpoints[ep_idx];
+                    eprintln!(
+                        "Session ended on {}: {}. Trying {} in {}s...",
+                        addr, err, next_addr, backoff_secs
+                    );
+                } else {
+                    eprintln!("Session ended: {}. Retrying in {}s...", err, backoff_secs);
+                }
+                time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
+    }
+}
