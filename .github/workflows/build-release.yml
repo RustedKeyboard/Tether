@@ -31,7 +31,7 @@ jobs:
           - name: windows-arm64
             os: windows-11-arm
           - name: macos-arm64-x64
-            os: macos-26
+            os: macos-15-intel
           - name: linux-x64
             os: ubuntu-24.04
           - name: linux-arm64
@@ -59,7 +59,8 @@ jobs:
             pkg-config build-essential nasm musl-tools \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev libclang-dev
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
+            libegl-dev libgl-dev libgles-dev libclang-dev
 
       - name: Install Linux ARM64 desktop & musl dependencies
         if: matrix.name == 'linux-arm64'
@@ -69,7 +70,8 @@ jobs:
             pkg-config build-essential musl-tools \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev libclang-dev
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
+            libegl-dev libgl-dev libgles-dev libclang-dev
 
       - name: Build Windows x64 & x86 agent templates
         if: matrix.name == 'windows-x64-x86'
@@ -94,12 +96,12 @@ jobs:
         if: matrix.name == 'macos-arm64-x64'
         run: |
           mkdir -p dist-templates
-          cargo build --release -p tether-agent
-          cp target/release/tether-agent dist-templates/tether-agent-macos-arm64
           brew install nasm
-          rustup target add x86_64-apple-darwin
-          cargo build --release -p tether-agent --target x86_64-apple-darwin
-          cp target/x86_64-apple-darwin/release/tether-agent dist-templates/tether-agent-macos-x64
+          cargo build --release -p tether-agent
+          cp target/release/tether-agent dist-templates/tether-agent-macos-x64
+          rustup target add aarch64-apple-darwin
+          cargo build --release -p tether-agent --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/tether-agent dist-templates/tether-agent-macos-arm64
           chmod +x dist-templates/tether-agent-macos-arm64 dist-templates/tether-agent-macos-x64
 
       - name: Build Linux x64 desktop, headless & static musl agent templates
@@ -171,7 +173,7 @@ jobs:
           - name: linux-arm64
             os: ubuntu-24.04-arm
           - name: macos-arm64
-            os: macos-26
+            os: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -191,10 +193,17 @@ jobs:
             pkg-config build-essential \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev libclang-dev
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev \
+            libegl-dev libgl-dev libgles-dev libclang-dev
           if [ "${{ matrix.name }}" = "linux-x64" ]; then
             sudo apt-get install -y nasm
           fi
+
+      - name: Install macOS build dependencies
+        if: matrix.name == 'macos-arm64'
+        run: |
+          brew install nasm
+          rustup target add aarch64-apple-darwin
 
       - name: Download all 13 agent templates
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -293,9 +302,15 @@ jobs:
           TETHER_AGENT_TEMPLATE_LINUX_ARMV7_MUSL: ${{ github.workspace }}/bundled-templates/tether-agent-linux-armv7-musl
           TETHER_AGENT_TEMPLATE_FREEBSD_X64: ${{ github.workspace }}/bundled-templates/tether-agent-freebsd-x64
         run: |
-          cargo build --release --bin tether-server
-          mkdir -p release-pkg
-          cp target/release/tether-server release-pkg/tether-server
+          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+            cargo build --release --bin tether-server --target aarch64-apple-darwin
+            mkdir -p release-pkg
+            cp target/aarch64-apple-darwin/release/tether-server release-pkg/tether-server
+          else
+            cargo build --release --bin tether-server
+            mkdir -p release-pkg
+            cp target/release/tether-server release-pkg/tether-server
+          fi
           chmod +x release-pkg/tether-server
           cp README.md release-pkg/README.md
           tar -czf tether-server-${{ matrix.name }}.tar.gz -C release-pkg tether-server README.md
