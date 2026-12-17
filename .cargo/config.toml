@@ -1,0 +1,11 @@
+# Statically link the Visual C++ CRT (/MT) into all Windows MSVC binaries so
+# tether-agent and tether-server run on fresh Windows installs without
+# requiring the Microsoft Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

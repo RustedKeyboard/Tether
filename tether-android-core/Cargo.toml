@@ -1,6 +1,6 @@
 [package]
 name = "tether-android-core"
-version = "1.5.1"
+version = "1.5.2"
 edition = "2021"
 description = "Shared Rust mTLS 1.3 Tether agent engine and Android JNI bridge"
 license = "AGPL-3.0-only"

@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "tether"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "argon2",
  "clap",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "tether-agent"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "enigo",
  "hex",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "tether-android-core"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "hex",
  "jni",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "tether-common"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "flate2",
  "hex",
