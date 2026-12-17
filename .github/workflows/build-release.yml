@@ -31,7 +31,7 @@ jobs:
           - name: windows-arm64
             os: windows-11-arm
           - name: macos-arm64-x64
-            os: macos-15
+            os: macos-26
           - name: linux-x64
             os: ubuntu-24.04
           - name: linux-arm64
@@ -59,7 +59,7 @@ jobs:
             pkg-config build-essential nasm musl-tools \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libclang-dev
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev libclang-dev
 
       - name: Install Linux ARM64 desktop & musl dependencies
         if: matrix.name == 'linux-arm64'
@@ -69,7 +69,7 @@ jobs:
             pkg-config build-essential musl-tools \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libclang-dev
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev libclang-dev
 
       - name: Build Windows x64 & x86 agent templates
         if: matrix.name == 'windows-x64-x86'
@@ -171,7 +171,7 @@ jobs:
           - name: linux-arm64
             os: ubuntu-24.04-arm
           - name: macos-arm64
-            os: macos-15
+            os: macos-26
 
     steps:
       - name: Checkout repository
@@ -191,7 +191,7 @@ jobs:
             pkg-config build-essential \
             libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libdbus-1-dev libxdo-dev libxkbcommon-dev \
-            libpipewire-0.3-dev libclang-dev
+            libpipewire-0.3-dev libwayland-dev libgbm-dev libdrm-dev libclang-dev
           if [ "${{ matrix.name }}" = "linux-x64" ]; then
             sudo apt-get install -y nasm
           fi

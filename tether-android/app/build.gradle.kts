@@ -35,7 +35,7 @@ val appVersionName = (System.getenv("TETHER_ANDROID_VERSION_NAME")
 
 android {
     namespace = "com.tether.agent"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.rustedkeyboard.tether"
