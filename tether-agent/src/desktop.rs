@@ -235,15 +235,23 @@ fn run_capture_loop(
     let mut h264_dims: (usize, usize) = (0, 0);
     let mut active_mon_idx = initial_mon_idx;
     let mut h264_frame_counter: u64 = 0;
+    let mut last_error_msg: Option<String> = None;
+    let mut last_error_sent: Option<Instant> = None;
+    let mut force_recovery_keyframe = false;
 
     while !stop_flag.load(Ordering::SeqCst) {
         let tick_start = Instant::now();
         #[cfg(windows)]
-        if crate::win_service::sync_thread_to_input_desktop() {
-            prev_rgba.clear();
-            prev_dims = (0, 0);
-        }
-        let snap = {
+        let desktop_sync = {
+            let sync = crate::win_service::sync_thread_to_input_desktop_detailed();
+            if sync.switched {
+                prev_rgba.clear();
+                prev_dims = (0, 0);
+                force_recovery_keyframe = true;
+            }
+            sync
+        };
+        let mut snap = {
             let mut g = match params.lock() {
                 Ok(g) => g,
                 Err(_) => break,
@@ -252,6 +260,10 @@ fn run_capture_loop(
             g.force_keyframe = false;
             s
         };
+        if force_recovery_keyframe {
+            snap.force_keyframe = true;
+            force_recovery_keyframe = false;
+        }
 
         let all_xcap = match xcap::Monitor::all() {
             Ok(list) if !list.is_empty() => list,
@@ -276,18 +288,37 @@ fn run_capture_loop(
             }
         }
 
-        let img = match all_xcap[mon_idx].capture_image() {
-            Ok(i) => i,
-            Err(e) => {
-                send_desktop_error(&control_tx, session_id, &format!("Capture failed: {}", e));
+        #[cfg(windows)]
+        let captured = capture_monitor_rgba(&all_xcap[mon_idx], &desktop_sync);
+        #[cfg(not(windows))]
+        let captured = capture_monitor_rgba(&all_xcap[mon_idx]);
+
+        let (width, height, rgba_buf) = match captured {
+            Ok(frame) => {
+                if last_error_msg.is_some() {
+                    last_error_msg = None;
+                    last_error_sent = None;
+                    prev_rgba.clear();
+                    prev_dims = (0, 0);
+                    snap.force_keyframe = true;
+                }
+                frame
+            }
+            Err(err_msg) => {
+                let should_send = match (&last_error_msg, last_error_sent) {
+                    (Some(prev), Some(ts)) if prev == &err_msg && ts.elapsed() < Duration::from_secs(5) => false,
+                    _ => true,
+                };
+                if should_send {
+                    send_desktop_error(&control_tx, session_id, &err_msg);
+                    last_error_msg = Some(err_msg);
+                    last_error_sent = Some(Instant::now());
+                }
                 thread::sleep(Duration::from_millis(400));
                 continue;
             }
         };
-
-        let width = img.width();
-        let height = img.height();
-        let rgba = img.as_raw();
+        let rgba = rgba_buf.as_slice();
 
         if width == 0 || height == 0 {
             thread::sleep(Duration::from_millis(100));
@@ -556,7 +587,7 @@ fn tile_changed(
 #[cfg(feature = "desktop")]
 pub fn capture_primary_thumbnail_jpeg(max_width: u32, quality: u8) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
-    crate::win_service::sync_thread_to_input_desktop();
+    let sync = crate::win_service::sync_thread_to_input_desktop_detailed();
     if !has_graphical_display() {
         return Err("No graphical display session".to_string());
     }
@@ -569,11 +600,13 @@ pub fn capture_primary_thumbnail_jpeg(max_width: u32, quality: u8) -> Result<Vec
         .find(|m| m.is_primary().unwrap_or(false))
         .unwrap_or(&monitors[0]);
 
-    let img = primary
-        .capture_image()
-        .map_err(|e| format!("Thumbnail capture failed: {}", e))?;
-    let src_w = img.width();
-    let src_h = img.height();
+    #[cfg(windows)]
+    let (src_w, src_h, src_buf) = capture_monitor_rgba(primary, &sync)
+        .map_err(|e| format!("Thumbnail {}", e))?;
+    #[cfg(not(windows))]
+    let (src_w, src_h, src_buf) = capture_monitor_rgba(primary)
+        .map_err(|e| format!("Thumbnail {}", e))?;
+
     if src_w == 0 || src_h == 0 {
         return Err("Empty capture image".to_string());
     }
@@ -585,7 +618,7 @@ pub fn capture_primary_thumbnail_jpeg(max_width: u32, quality: u8) -> Result<Vec
         (src_w, src_h)
     };
 
-    let src = img.as_raw();
+    let src = src_buf.as_slice();
     let mut scaled = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
     for dy in 0..dst_h {
         let sy = ((dy as u64) * (src_h as u64) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
@@ -603,4 +636,108 @@ pub fn capture_primary_thumbnail_jpeg(max_width: u32, quality: u8) -> Result<Vec
     enc.encode(&scaled, dst_w as u16, dst_h as u16, ColorType::Rgba)
         .map_err(|e| format!("Thumbnail JPEG encode failed: {}", e))?;
     Ok(jpeg)
+}
+
+#[cfg(all(feature = "desktop", windows))]
+fn capture_monitor_rgba(
+    monitor: &xcap::Monitor,
+    sync: &crate::win_service::DesktopSyncStatus,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let x = monitor.x().unwrap_or(0);
+    let y = monitor.y().unwrap_or(0);
+    let width = monitor.width().unwrap_or(0);
+    let height = monitor.height().unwrap_or(0);
+    if width == 0 || height == 0 {
+        return Err("Display reported 0x0 resolution".to_string());
+    }
+
+    let mut last_err: Option<(u32, String)> = None;
+
+    // 1. Primary Windows capture path: direct Win32 GetDC(NULL) + BitBlt(SRCCOPY | CAPTUREBLT).
+    // Works reliably on WinSta0\Default and WinSta0\Winlogon (when running as SYSTEM service).
+    if !sync.access_denied && sync.set_desktop_error.is_none() {
+        match crate::win_service::capture_rect_win32_gdi(x, y, width, height) {
+            Ok(rgba) => return Ok((width, height, rgba)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // 2. If SetThreadDesktop failed on this long-lived thread (e.g. ERROR_BUSY) or BitBlt returned
+    // an invalid desktop handle during a desktop transition, retry on a clean helper thread with
+    // zero prior USER/GDI affinity so SetThreadDesktop attaches cleanly to OpenInputDesktop.
+    if !sync.access_denied {
+        match crate::win_service::capture_rect_on_fresh_desktop_thread(x, y, width, height) {
+            Ok(rgba) => return Ok((width, height, rgba)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // 3. Final fallback to xcap's capture_image (skip if we already know access was denied).
+    if !sync.access_denied {
+        if let Ok(img) = monitor.capture_image() {
+            return Ok((img.width(), img.height(), img.into_raw()));
+        }
+    }
+
+    let (code, detail) = last_err.unwrap_or_else(|| {
+        if sync.access_denied {
+            (5, "OpenInputDesktop denied (secure desktop active)".to_string())
+        } else {
+            (6, "The handle is invalid. (0x80070006)".to_string())
+        }
+    });
+    Err(format_win32_capture_error(
+        code,
+        &detail,
+        sync.access_denied,
+        crate::win_service::is_running_as_system(),
+    ))
+}
+
+#[cfg(all(feature = "desktop", not(windows)))]
+fn capture_monitor_rgba(monitor: &xcap::Monitor) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = monitor
+        .capture_image()
+        .map_err(|e| format!("Capture failed: {}", e))?;
+    Ok((img.width(), img.height(), img.into_raw()))
+}
+
+#[cfg(any(all(feature = "desktop", windows), test))]
+fn format_win32_capture_error(
+    win32_code: u32,
+    detail: &str,
+    access_denied: bool,
+    is_system_service: bool,
+) -> String {
+    let is_invalid_handle = win32_code == 6
+        || detail.contains("0x80070006")
+        || detail.to_ascii_lowercase().contains("handle is invalid");
+    let is_access_denied = access_denied || win32_code == 5;
+
+    if is_access_denied || (is_invalid_handle && !is_system_service) {
+        return "Screen is locked, on a UAC prompt, or on another desktop. Install Tether as a Windows Service (run installer as Administrator) to control lock/logon screens and UAC prompts. Retrying automatically...".to_string();
+    }
+    if is_invalid_handle {
+        return "Display surface temporarily unavailable (screen asleep, switching desktops, or no active console display). Retrying automatically...".to_string();
+    }
+    format!("Capture failed: {}", detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_capture_error_messages_are_actionable() {
+        let user_locked = format_win32_capture_error(6, "BitBlt failed (Win32 error 6)", false, false);
+        assert!(user_locked.contains("Windows Service"));
+        assert!(user_locked.contains("locked"));
+
+        let user_uac = format_win32_capture_error(5, "OpenInputDesktop denied", true, false);
+        assert!(user_uac.contains("Windows Service"));
+
+        let svc_asleep = format_win32_capture_error(6, "BitBlt failed (Win32 error 6)", false, true);
+        assert!(svc_asleep.contains("Display surface temporarily unavailable"));
+        assert!(!svc_asleep.contains("0x80070006"));
+    }
 }

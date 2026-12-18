@@ -515,8 +515,11 @@ function escapeHtml(text) {
         .replace(/'/g, '&#39;');
 }
 
+let desktopErrorBannerActive = false;
+
 function showBanner(kind, text) {
     const el = document.getElementById('session-banner');
+    desktopErrorBannerActive = false;
     if (!text) {
         el.className = 'banner';
         el.textContent = '';
@@ -825,6 +828,7 @@ function handleControlMessage(msg) {
         }
         case 'desktop_error':
             showBanner('err', 'Desktop: ' + msg.error);
+            desktopErrorBannerActive = true;
             break;
         case 'fs_drives_result':
             renderFsSidebar(msg.drives || [], msg.shortcuts || []);
@@ -1042,6 +1046,7 @@ function startDesktop() {
 
 function stopDesktop() {
     if (!desktopRunning) return;
+    releaseHeldCanvasKeys();
     sendControl({ type: 'desktop_stop', session_id: desktopSessionId });
     desktopRunning = false;
     resetVideoDecoder();
@@ -1131,6 +1136,9 @@ function handleDesktopBinaryFrame(payload) {
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
     const sid = view.getUint32(0, false);
     if (sid !== desktopSessionId) return;
+    if (desktopErrorBannerActive) {
+        showBanner('', '');
+    }
 
     const codec = payload[4];
     const flags = payload[5];
@@ -1254,6 +1262,22 @@ function sendShortcut(name) {
     sendControl({ type: 'input_event', session_id: desktopSessionId, event: { kind: 'shortcut', name } });
 }
 
+const heldCanvasKeys = new Map();
+const MODIFIER_CODES = new Set([
+    'ShiftLeft', 'ShiftRight',
+    'ControlLeft', 'ControlRight',
+    'AltLeft', 'AltRight',
+    'MetaLeft', 'MetaRight'
+]);
+
+function releaseHeldCanvasKeys() {
+    if (heldCanvasKeys.size === 0) return;
+    for (const [code, key] of heldCanvasKeys.entries()) {
+        sendInput({ kind: 'key_up', code, key });
+    }
+    heldCanvasKeys.clear();
+}
+
 function bindCanvasInput() {
     const canvas = document.getElementById('desktop-canvas');
     canvas.addEventListener('contextmenu', e => e.preventDefault());
@@ -1287,13 +1311,22 @@ function bindCanvasInput() {
     }, { passive: false });
     canvas.addEventListener('keydown', e => {
         if (!canSendInput()) return;
+        if (e.isComposing || e.key === 'Process') return;
         e.preventDefault();
+        if (e.repeat && MODIFIER_CODES.has(e.code)) return;
+        if (e.code) heldCanvasKeys.set(e.code, e.key);
         sendInput({ kind: 'key_down', code: e.code, key: e.key });
     });
     canvas.addEventListener('keyup', e => {
         if (!canSendInput()) return;
         e.preventDefault();
+        if (e.code) heldCanvasKeys.delete(e.code);
         sendInput({ kind: 'key_up', code: e.code, key: e.key });
+    });
+    canvas.addEventListener('blur', releaseHeldCanvasKeys);
+    window.addEventListener('blur', releaseHeldCanvasKeys);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) releaseHeldCanvasKeys();
     });
 
     bindCanvasTouchInput(canvas);

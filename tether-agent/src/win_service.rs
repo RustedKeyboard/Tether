@@ -11,8 +11,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_SERVICE_SPECIFIC_ERROR, HANDLE,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_INVALID_HANDLE,
+    ERROR_SERVICE_SPECIFIC_ERROR, HANDLE, WAIT_OBJECT_0,
+};
+#[cfg(feature = "desktop")]
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityIdentification,
@@ -504,30 +510,59 @@ pub fn uninstall_windows_service(svc_name: &str, client_key_id: &str, stop_now: 
     }
 }
 
+/// Detailed result from attempting to attach the calling thread to the active Windows input desktop.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub struct DesktopSyncStatus {
+    pub switched: bool,
+    pub access_denied: bool,
+    pub set_desktop_error: Option<u32>,
+    pub desktop_name: Option<String>,
+}
+
 /// Attaches the calling thread to the currently active Windows input desktop
 /// (`WinSta0\Default`, `WinSta0\Winlogon` for the logon/lock screen & UAC prompts, or screensaver)
 /// whenever the active desktop differs from the thread's current desktop.
 /// Returns `true` if the thread switched to a different desktop.
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub fn sync_thread_to_input_desktop() -> bool {
+    sync_thread_to_input_desktop_detailed().switched
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub fn sync_thread_to_input_desktop_detailed() -> DesktopSyncStatus {
     use std::cell::Cell;
+    const DESKTOP_READ_AND_SWITCH: u32 = 0x0001 | 0x0040 | 0x0100; // READOBJECTS | ENUMERATE | SWITCHDESKTOP
+
     thread_local! {
         static OWNED_DESKTOP: Cell<*mut core::ffi::c_void> = const { Cell::new(null_mut()) };
     }
 
+    let mut status = DesktopSyncStatus::default();
     unsafe {
-        let input_desk = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
+        let mut input_desk = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
         if input_desk.is_null() {
-            return false;
+            let err1 = GetLastError();
+            input_desk = OpenInputDesktop(0, 0, DESKTOP_READ_AND_SWITCH);
+            if input_desk.is_null() {
+                let err2 = GetLastError();
+                if err1 == ERROR_ACCESS_DENIED || err2 == ERROR_ACCESS_DENIED {
+                    status.access_denied = true;
+                }
+                return status;
+            }
         }
         let current_desk = GetThreadDesktop(GetCurrentThreadId());
-        let same_name = match (desktop_name(current_desk), desktop_name(input_desk)) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+        let cur_name = desktop_name(current_desk);
+        let inp_name = desktop_name(input_desk);
+        let same_name = match (&cur_name, &inp_name) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
         };
         if same_name {
+            status.desktop_name = cur_name;
             CloseDesktop(input_desk);
-            return false;
+            return status;
         }
         let switched = SetThreadDesktop(input_desk) != 0;
         if switched {
@@ -539,12 +574,180 @@ pub fn sync_thread_to_input_desktop() -> bool {
                     CloseDesktop(prev);
                 }
             });
-            true
+            status.switched = true;
+            status.desktop_name = inp_name;
         } else {
+            status.set_desktop_error = Some(GetLastError());
+            status.desktop_name = cur_name;
             CloseDesktop(input_desk);
-            false
         }
     }
+    status
+}
+
+/// Captures a screen rectangle directly via Win32 GDI (`GetDC(NULL)` + `BitBlt(SRCCOPY | CAPTUREBLT)`),
+/// returning tightly packed RGBA pixels (`width * height * 4`).
+/// Unlike `xcap`'s `GetWindowDC(GetDesktopWindow())`, this explicitly validates every GDI handle,
+/// captures layered/translucent windows (`CAPTUREBLT`), and works reliably on `WinSta0\Winlogon`.
+#[cfg(feature = "desktop")]
+pub fn capture_rect_win32_gdi(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, (u32, String)> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err((0, format!("Invalid capture dimensions {}x{}", width, height)));
+    }
+    let w = width as i32;
+    let h = height as i32;
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ReleaseDC(null_mut(), self.0);
+                }
+            }
+        }
+    }
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+    struct BitmapGuard(HBITMAP);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteObject(self.0 as HGDIOBJ);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let hdc_screen = GetDC(null_mut());
+        if hdc_screen.is_null() {
+            let err = GetLastError();
+            return Err((
+                if err == 0 { ERROR_INVALID_HANDLE } else { err },
+                format!("GetDC(NULL) failed (Win32 error {})", err),
+            ));
+        }
+        let _screen_guard = ScreenDcGuard(hdc_screen);
+
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.is_null() {
+            let err = GetLastError();
+            return Err((err, format!("CreateCompatibleDC failed (Win32 error {})", err)));
+        }
+        let _mem_guard = MemDcGuard(hdc_mem);
+
+        let hbitmap = CreateCompatibleBitmap(hdc_screen, w, h);
+        if hbitmap.is_null() {
+            let err = GetLastError();
+            return Err((
+                err,
+                format!("CreateCompatibleBitmap({}x{}) failed (Win32 error {})", w, h, err),
+            ));
+        }
+        let _bmp_guard = BitmapGuard(hbitmap);
+
+        let prev_obj = SelectObject(hdc_mem, hbitmap as HGDIOBJ);
+        if prev_obj.is_null() {
+            let err = GetLastError();
+            return Err((err, format!("SelectObject failed (Win32 error {})", err)));
+        }
+
+        let mut blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT);
+        if blt_ok == 0 {
+            blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
+        }
+        if blt_ok == 0 {
+            let err = GetLastError();
+            SelectObject(hdc_mem, prev_obj);
+            return Err((
+                if err == 0 { ERROR_INVALID_HANDLE } else { err },
+                format!("BitBlt failed (Win32 error {})", err),
+            ));
+        }
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+        let lines = GetDIBits(
+            hdc_mem,
+            hbitmap,
+            0,
+            height,
+            buf.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(hdc_mem, prev_obj);
+
+        if lines == 0 {
+            let err = GetLastError();
+            return Err((err, format!("GetDIBits failed (Win32 error {})", err)));
+        }
+
+        // Convert BGRA -> RGBA with opaque alpha.
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Ok(buf)
+    }
+}
+
+/// Captures a screen rectangle on a brand-new OS thread with no prior USER/GDI desktop
+/// affinity, ensuring `SetThreadDesktop` cannot fail with `ERROR_BUSY` when switching
+/// between `WinSta0\Default` and `WinSta0\Winlogon`.
+#[cfg(feature = "desktop")]
+pub fn capture_rect_on_fresh_desktop_thread(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, (u32, String)> {
+    let handle = std::thread::Builder::new()
+        .name("tether-gdi-capture".to_string())
+        .spawn(move || {
+            let sync = sync_thread_to_input_desktop_detailed();
+            if sync.access_denied {
+                return Err((
+                    ERROR_ACCESS_DENIED,
+                    "OpenInputDesktop denied (secure desktop active)".to_string(),
+                ));
+            }
+            capture_rect_win32_gdi(x, y, width, height)
+        })
+        .map_err(|e| (0, format!("Failed to spawn capture thread: {}", e)))?;
+
+    handle
+        .join()
+        .unwrap_or_else(|_| Err((0, "Capture helper thread panicked".to_string())))
 }
 
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]

@@ -1,6 +1,6 @@
 [package]
 name = "tether-common"
-version = "1.5.4"
+version = "1.5.5"
 edition = "2021"
 description = "Shared cryptographic stamping, certificate helpers, and multiplexed binary wire protocol for Tether"
 license = "AGPL-3.0-only"

@@ -114,13 +114,18 @@ fn apply_input(enigo: &mut Enigo, event: RemoteInput, bounds: Option<&MonitorInf
                 let _ = enigo.scroll(dx.clamp(-10, 10), Axis::Horizontal);
             }
         }
-        RemoteInput::KeyDown { code, key } => {
-            if let Some(k) = map_dom_key(&code, &key) {
+        RemoteInput::KeyDown { code, key } => match map_dom_key(&code, &key) {
+            Some(MappedDomKey::Key(k)) => {
                 let _ = enigo.key(k, Direction::Press);
             }
-        }
+            Some(MappedDomKey::TextFallback(ch)) => {
+                let mut buf = [0u8; 4];
+                let _ = enigo.text(ch.encode_utf8(&mut buf));
+            }
+            None => {}
+        },
         RemoteInput::KeyUp { code, key } => {
-            if let Some(k) = map_dom_key(&code, &key) {
+            if let Some(MappedDomKey::Key(k)) = map_dom_key(&code, &key) {
                 let _ = enigo.key(k, Direction::Release);
             }
         }
@@ -150,11 +155,17 @@ fn apply_input(enigo: &mut Enigo, event: RemoteInput, bounds: Option<&MonitorInf
             }
             "ctrl_c" => {
                 let _ = enigo.key(Key::Control, Direction::Press);
+                #[cfg(target_os = "windows")]
+                let _ = enigo.key(Key::C, Direction::Click);
+                #[cfg(not(target_os = "windows"))]
                 let _ = enigo.key(Key::Unicode('c'), Direction::Click);
                 let _ = enigo.key(Key::Control, Direction::Release);
             }
             "ctrl_v" => {
                 let _ = enigo.key(Key::Control, Direction::Press);
+                #[cfg(target_os = "windows")]
+                let _ = enigo.key(Key::V, Direction::Click);
+                #[cfg(not(target_os = "windows"))]
                 let _ = enigo.key(Key::Unicode('v'), Direction::Click);
                 let _ = enigo.key(Key::Control, Direction::Release);
             }
@@ -170,7 +181,7 @@ fn apply_input(enigo: &mut Enigo, event: RemoteInput, bounds: Option<&MonitorInf
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = enigo.key(Key::Print, Direction::Click);
+                    let _ = enigo.key(Key::PrintScr, Direction::Click);
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -183,11 +194,17 @@ fn apply_input(enigo: &mut Enigo, event: RemoteInput, bounds: Option<&MonitorInf
             }
             "win_d" => {
                 let _ = enigo.key(Key::Meta, Direction::Press);
+                #[cfg(target_os = "windows")]
+                let _ = enigo.key(Key::D, Direction::Click);
+                #[cfg(not(target_os = "windows"))]
                 let _ = enigo.key(Key::Unicode('d'), Direction::Click);
                 let _ = enigo.key(Key::Meta, Direction::Release);
             }
             "win_r" => {
                 let _ = enigo.key(Key::Meta, Direction::Press);
+                #[cfg(target_os = "windows")]
+                let _ = enigo.key(Key::R, Direction::Click);
+                #[cfg(not(target_os = "windows"))]
                 let _ = enigo.key(Key::Unicode('r'), Direction::Click);
                 let _ = enigo.key(Key::Meta, Direction::Release);
             }
@@ -197,7 +214,18 @@ fn apply_input(enigo: &mut Enigo, event: RemoteInput, bounds: Option<&MonitorInf
 }
 
 #[cfg(feature = "desktop")]
-fn map_dom_key(code: &str, key: &str) -> Option<Key> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MappedDomKey {
+    /// Physical or control OS key that supports distinct press and release events.
+    Key(Key),
+    /// Direct Unicode text fallback for characters without a standard physical DOM key code
+    /// (e.g., IME/virtual keyboard symbols). Injected on KeyDown via `enigo.text(...)` to avoid
+    /// `enigo`'s Windows `VkKeyScanExW` shift-byte bug on shifted Unicode characters.
+    TextFallback(char),
+}
+
+#[cfg(feature = "desktop")]
+fn map_dom_key(code: &str, key: &str) -> Option<MappedDomKey> {
     let mapped = match code {
         "Enter" | "NumpadEnter" => Key::Return,
         "Tab" => Key::Tab,
@@ -215,11 +243,43 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "ArrowDown" => Key::DownArrow,
         "ArrowLeft" => Key::LeftArrow,
         "ArrowRight" => Key::RightArrow,
-        "ShiftLeft" | "ShiftRight" => Key::Shift,
-        "ControlLeft" | "ControlRight" => Key::Control,
+        "ShiftLeft" => Key::LShift,
+        "ShiftRight" => Key::RShift,
+        "ControlLeft" => Key::LControl,
+        "ControlRight" => Key::RControl,
+        #[cfg(target_os = "windows")]
+        "AltLeft" => Key::LMenu,
+        #[cfg(target_os = "windows")]
+        "AltRight" => Key::RMenu,
+        #[cfg(target_os = "macos")]
+        "AltLeft" => Key::Option,
+        #[cfg(target_os = "macos")]
+        "AltRight" => Key::ROption,
+        #[cfg(all(unix, not(target_os = "macos")))]
         "AltLeft" | "AltRight" => Key::Alt,
+        #[cfg(target_os = "windows")]
+        "MetaLeft" => Key::LWin,
+        #[cfg(target_os = "windows")]
+        "MetaRight" => Key::RWin,
+        #[cfg(target_os = "macos")]
+        "MetaLeft" => Key::Meta,
+        #[cfg(target_os = "macos")]
+        "MetaRight" => Key::RCommand,
+        #[cfg(all(unix, not(target_os = "macos")))]
         "MetaLeft" | "MetaRight" => Key::Meta,
         "CapsLock" => Key::CapsLock,
+        #[cfg(not(target_os = "macos"))]
+        "NumLock" => Key::Numlock,
+        #[cfg(target_os = "windows")]
+        "ScrollLock" => Key::Scroll,
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "ScrollLock" => Key::ScrollLock,
+        #[cfg(not(target_os = "macos"))]
+        "Pause" => Key::Pause,
+        #[cfg(not(target_os = "macos"))]
+        "PrintScreen" => Key::PrintScr,
+        #[cfg(target_os = "windows")]
+        "ContextMenu" => Key::Apps,
         "F1" => Key::F1,
         "F2" => Key::F2,
         "F3" => Key::F3,
@@ -232,13 +292,286 @@ fn map_dom_key(code: &str, key: &str) -> Option<Key> {
         "F10" => Key::F10,
         "F11" => Key::F11,
         "F12" => Key::F12,
+        "Numpad0" => Key::Numpad0,
+        "Numpad1" => Key::Numpad1,
+        "Numpad2" => Key::Numpad2,
+        "Numpad3" => Key::Numpad3,
+        "Numpad4" => Key::Numpad4,
+        "Numpad5" => Key::Numpad5,
+        "Numpad6" => Key::Numpad6,
+        "Numpad7" => Key::Numpad7,
+        "Numpad8" => Key::Numpad8,
+        "Numpad9" => Key::Numpad9,
+        "NumpadAdd" => Key::Add,
+        "NumpadSubtract" => Key::Subtract,
+        "NumpadMultiply" => Key::Multiply,
+        "NumpadDivide" => Key::Divide,
+        "NumpadDecimal" => Key::Decimal,
+
+        // Physical alphanumeric & punctuation keys: map by DOM physical `code` rather than
+        // shifted `e.key` so combos like Shift+2 -> `@`, Shift+A -> `A`, Ctrl+Shift+C, etc.
+        // inject the real physical VK/scancode while the modifier is held down, and so KeyUp
+        // always matches KeyDown even if Shift is released early.
+        #[cfg(target_os = "windows")]
+        "Digit0" => Key::Num0,
+        #[cfg(target_os = "windows")]
+        "Digit1" => Key::Num1,
+        #[cfg(target_os = "windows")]
+        "Digit2" => Key::Num2,
+        #[cfg(target_os = "windows")]
+        "Digit3" => Key::Num3,
+        #[cfg(target_os = "windows")]
+        "Digit4" => Key::Num4,
+        #[cfg(target_os = "windows")]
+        "Digit5" => Key::Num5,
+        #[cfg(target_os = "windows")]
+        "Digit6" => Key::Num6,
+        #[cfg(target_os = "windows")]
+        "Digit7" => Key::Num7,
+        #[cfg(target_os = "windows")]
+        "Digit8" => Key::Num8,
+        #[cfg(target_os = "windows")]
+        "Digit9" => Key::Num9,
+        #[cfg(target_os = "windows")]
+        "KeyA" => Key::A,
+        #[cfg(target_os = "windows")]
+        "KeyB" => Key::B,
+        #[cfg(target_os = "windows")]
+        "KeyC" => Key::C,
+        #[cfg(target_os = "windows")]
+        "KeyD" => Key::D,
+        #[cfg(target_os = "windows")]
+        "KeyE" => Key::E,
+        #[cfg(target_os = "windows")]
+        "KeyF" => Key::F,
+        #[cfg(target_os = "windows")]
+        "KeyG" => Key::G,
+        #[cfg(target_os = "windows")]
+        "KeyH" => Key::H,
+        #[cfg(target_os = "windows")]
+        "KeyI" => Key::I,
+        #[cfg(target_os = "windows")]
+        "KeyJ" => Key::J,
+        #[cfg(target_os = "windows")]
+        "KeyK" => Key::K,
+        #[cfg(target_os = "windows")]
+        "KeyL" => Key::L,
+        #[cfg(target_os = "windows")]
+        "KeyM" => Key::M,
+        #[cfg(target_os = "windows")]
+        "KeyN" => Key::N,
+        #[cfg(target_os = "windows")]
+        "KeyO" => Key::O,
+        #[cfg(target_os = "windows")]
+        "KeyP" => Key::P,
+        #[cfg(target_os = "windows")]
+        "KeyQ" => Key::Q,
+        #[cfg(target_os = "windows")]
+        "KeyR" => Key::R,
+        #[cfg(target_os = "windows")]
+        "KeyS" => Key::S,
+        #[cfg(target_os = "windows")]
+        "KeyT" => Key::T,
+        #[cfg(target_os = "windows")]
+        "KeyU" => Key::U,
+        #[cfg(target_os = "windows")]
+        "KeyV" => Key::V,
+        #[cfg(target_os = "windows")]
+        "KeyW" => Key::W,
+        #[cfg(target_os = "windows")]
+        "KeyX" => Key::X,
+        #[cfg(target_os = "windows")]
+        "KeyY" => Key::Y,
+        #[cfg(target_os = "windows")]
+        "KeyZ" => Key::Z,
+        #[cfg(target_os = "windows")]
+        "Minus" => Key::OEMMinus,
+        #[cfg(target_os = "windows")]
+        "Equal" => Key::OEMPlus,
+        #[cfg(target_os = "windows")]
+        "BracketLeft" => Key::OEM4,
+        #[cfg(target_os = "windows")]
+        "BracketRight" => Key::OEM6,
+        #[cfg(target_os = "windows")]
+        "Backslash" => Key::OEM5,
+        #[cfg(target_os = "windows")]
+        "Semicolon" => Key::OEM1,
+        #[cfg(target_os = "windows")]
+        "Quote" => Key::OEM7,
+        #[cfg(target_os = "windows")]
+        "Backquote" => Key::OEM3,
+        #[cfg(target_os = "windows")]
+        "Comma" => Key::OEMComma,
+        #[cfg(target_os = "windows")]
+        "Period" => Key::OEMPeriod,
+        #[cfg(target_os = "windows")]
+        "Slash" => Key::OEM2,
+        #[cfg(target_os = "windows")]
+        "IntlBackslash" => Key::OEM102,
+
+        #[cfg(not(target_os = "windows"))]
+        "Digit0" => Key::Unicode('0'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit1" => Key::Unicode('1'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit2" => Key::Unicode('2'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit3" => Key::Unicode('3'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit4" => Key::Unicode('4'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit5" => Key::Unicode('5'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit6" => Key::Unicode('6'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit7" => Key::Unicode('7'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit8" => Key::Unicode('8'),
+        #[cfg(not(target_os = "windows"))]
+        "Digit9" => Key::Unicode('9'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyA" => Key::Unicode('a'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyB" => Key::Unicode('b'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyC" => Key::Unicode('c'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyD" => Key::Unicode('d'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyE" => Key::Unicode('e'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyF" => Key::Unicode('f'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyG" => Key::Unicode('g'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyH" => Key::Unicode('h'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyI" => Key::Unicode('i'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyJ" => Key::Unicode('j'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyK" => Key::Unicode('k'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyL" => Key::Unicode('l'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyM" => Key::Unicode('m'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyN" => Key::Unicode('n'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyO" => Key::Unicode('o'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyP" => Key::Unicode('p'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyQ" => Key::Unicode('q'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyR" => Key::Unicode('r'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyS" => Key::Unicode('s'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyT" => Key::Unicode('t'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyU" => Key::Unicode('u'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyV" => Key::Unicode('v'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyW" => Key::Unicode('w'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyX" => Key::Unicode('x'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyY" => Key::Unicode('y'),
+        #[cfg(not(target_os = "windows"))]
+        "KeyZ" => Key::Unicode('z'),
+        #[cfg(not(target_os = "windows"))]
+        "Minus" => Key::Unicode('-'),
+        #[cfg(not(target_os = "windows"))]
+        "Equal" => Key::Unicode('='),
+        #[cfg(not(target_os = "windows"))]
+        "BracketLeft" => Key::Unicode('['),
+        #[cfg(not(target_os = "windows"))]
+        "BracketRight" => Key::Unicode(']'),
+        #[cfg(not(target_os = "windows"))]
+        "Backslash" => Key::Unicode('\\'),
+        #[cfg(not(target_os = "windows"))]
+        "Semicolon" => Key::Unicode(';'),
+        #[cfg(not(target_os = "windows"))]
+        "Quote" => Key::Unicode('\''),
+        #[cfg(not(target_os = "windows"))]
+        "Backquote" => Key::Unicode('`'),
+        #[cfg(not(target_os = "windows"))]
+        "Comma" => Key::Unicode(','),
+        #[cfg(not(target_os = "windows"))]
+        "Period" => Key::Unicode('.'),
+        #[cfg(not(target_os = "windows"))]
+        "Slash" => Key::Unicode('/'),
+
         _ => {
             let mut chars = key.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                return Some(Key::Unicode(ch));
+                #[cfg(target_os = "windows")]
+                {
+                    return Some(MappedDomKey::TextFallback(ch));
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    return Some(MappedDomKey::Key(Key::Unicode(ch)));
+                }
             }
             return None;
         }
     };
-    Some(mapped)
+    Some(MappedDomKey::Key(mapped))
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_digit2_maps_to_physical_key_not_shifted_unicode() {
+        // When user holds Shift+2, browser sends ShiftLeft + Digit2 with key="@".
+        // On keyup (if Shift is released first), browser sends Digit2 with key="2".
+        // Both must map to the exact same physical key so Windows produces '@' and
+        // never mismatches press/release or hits enigo's VkKeyScanExW shift-byte bug.
+        let down = map_dom_key("Digit2", "@");
+        let up = map_dom_key("Digit2", "2");
+        assert_eq!(down, up);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(down, Some(MappedDomKey::Key(Key::Num2)));
+            assert_eq!(
+                map_dom_key("ShiftLeft", "Shift"),
+                Some(MappedDomKey::Key(Key::LShift))
+            );
+            assert_eq!(
+                map_dom_key("ShiftRight", "Shift"),
+                Some(MappedDomKey::Key(Key::RShift))
+            );
+            assert_eq!(
+                map_dom_key("KeyA", "A"),
+                Some(MappedDomKey::Key(Key::A))
+            );
+            assert_eq!(
+                map_dom_key("Minus", "_"),
+                Some(MappedDomKey::Key(Key::OEMMinus))
+            );
+            assert_eq!(
+                map_dom_key("BracketLeft", "{"),
+                Some(MappedDomKey::Key(Key::OEM4))
+            );
+            assert_eq!(
+                map_dom_key("Slash", "?"),
+                Some(MappedDomKey::Key(Key::OEM2))
+            );
+        }
+    }
+
+    #[test]
+    fn unmapped_code_falls_back_safely_for_unicode_char() {
+        let mapped = map_dom_key("Unidentified", "@");
+        #[cfg(target_os = "windows")]
+        assert_eq!(mapped, Some(MappedDomKey::TextFallback('@')));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(mapped, Some(MappedDomKey::Key(Key::Unicode('@'))));
+        assert_eq!(map_dom_key("Unidentified", "Dead"), None);
+    }
 }
