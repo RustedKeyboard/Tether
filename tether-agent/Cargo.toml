@@ -1,6 +1,6 @@
 [package]
 name = "tether-agent"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2021"
 description = "Standalone mTLS 1.3 Tether agent with Remote Desktop, File Transfer, and PTY Terminal"
 license = "AGPL-3.0-only"

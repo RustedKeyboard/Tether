@@ -647,9 +647,45 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                 </div>
                 <div id="security-toast" class="toast"></div>
 
+                <div id="acme-tls-section" data-admin-only="1" style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border)">
+                    <div class="panel-header" style="margin-bottom:6px">
+                        <h3 style="margin-bottom:0;font-size:15px">Automatic Let's Encrypt HTTPS</h3>
+                        <span id="acme-state-badge" class="badge">Checking...</span>
+                    </div>
+                    <p class="muted" id="acme-status-detail" style="margin-bottom:10px">Checking automatic Let's Encrypt status...</p>
+                    <p class="muted" style="margin-bottom:12px;font-size:12px">
+                        Works automatically on public servers with <strong>port 443</strong> (<code>TLS-ALPN-01</code>, no port 80 needed) or <strong>port 80</strong> (<code>HTTP-01</code>). Leave Domain blank to automatically obtain a short-lived Let's Encrypt certificate for this server's public IP; local/LAN hosts automatically fall back to self-signed TLS.
+                    </p>
+                    <div class="row" style="margin-bottom:12px;gap:18px;flex-wrap:wrap">
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+                            <input id="acme-enabled-cb" type="checkbox" checked>
+                            <span><strong>Enable Automatic Let's Encrypt HTTPS</strong></span>
+                        </label>
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+                            <input id="acme-staging-cb" type="checkbox">
+                            <span class="muted">Use Let's Encrypt Staging (test certs)</span>
+                        </label>
+                    </div>
+                    <div class="form-grid">
+                        <div class="field">
+                            <label for="acme-domain-input">Domain Name or Public IP (optional — blank = Auto Public IP)</label>
+                            <input id="acme-domain-input" class="input" type="text" placeholder="Auto-detect public IP, or e.g. tether.example.com">
+                        </div>
+                        <div class="field">
+                            <label for="acme-email-input">Contact Email (optional)</label>
+                            <input id="acme-email-input" class="input" type="email" placeholder="Optional — e.g. ops@example.com">
+                        </div>
+                    </div>
+                    <div class="row">
+                        <button id="acme-save-btn" class="btn" onclick="saveAcmeConfig()">Save Let's Encrypt Settings</button>
+                        <button id="acme-provision-btn" class="btn btn-secondary" onclick="provisionAcmeNow()">Provision / Renew Now</button>
+                    </div>
+                    <div id="acme-toast" class="toast"></div>
+                </div>
+
                 <div id="tls-upload-section" data-admin-only="1" style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border)">
-                    <h3 style="margin-bottom:6px;font-size:15px">HTTPS / TLS Certificate Hot-Reload (or ACME)</h3>
-                    <p class="muted" style="margin-bottom:10px">Start with <code>--acme-domain tether.example.com --acme-email ops@example.com</code> for automatic Let's Encrypt HTTP-01 certificates, or paste a custom PEM certificate chain + private key below to hot-reload live without restarting.</p>
+                    <h3 style="margin-bottom:6px;font-size:15px">Manual HTTPS / TLS Certificate Hot-Reload</h3>
+                    <p class="muted" style="margin-bottom:10px">Alternatively, paste a custom PEM certificate chain + private key below to hot-reload live without restarting (pauses automatic Let's Encrypt).</p>
                     <div class="form-grid">
                         <div class="field">
                             <label for="tls-cert-pem">Certificate Chain PEM (fullchain.pem)</label>
@@ -782,7 +818,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                 <div class="info-item"><span><code>GET /api/devices/{id}/thumbnail.jpg</code></span><span class="muted">Latest primary-monitor JPEG screenshot</span></div>
                 <div class="info-item"><span><code>GET / POST / DELETE /api/keys/groups</code></span><span class="muted">Manage Key Groups (Ed25519 CAs)</span></div>
                 <div class="info-item"><span><code>GET / POST / PUT / DELETE /api/users</code></span><span class="muted">Multi-user RBAC accounts, roles &amp; Key Group scopes (Admin)</span></div>
-                <div class="info-item"><span><code>GET /api/tls/status</code> &amp; <code>POST /api/tls/upload</code></span><span class="muted">Inspect ACME/TLS cert status &amp; live PEM hot-reload</span></div>
+                <div class="info-item"><span><code>GET /api/tls/status</code>, <code>POST /api/tls/acme/{config,provision}</code> &amp; <code>/api/tls/upload</code></span><span class="muted">Zero-config Let's Encrypt (TLS-ALPN-01 / HTTP-01 / IP certs) &amp; live PEM hot-reload</span></div>
                 <div class="info-item"><span><code>GET /api/keys/templates</code></span><span class="muted">List all 13 bundled Windows, macOS, Linux (glibc/musl/ARMv7) &amp; FreeBSD client targets</span></div>
                 <div class="info-item"><span><code>POST /api/keys/clients/generate</code> &amp; <code>/generate-profile</code></span><span class="muted">Mint &amp; download paired client binary or Android signed .tethercfg / QR</span></div>
                 <div class="info-item"><span><code>GET / POST revoke / DELETE /api/keys/clients</code></span><span class="muted">Manage issued client keys &amp; live persistence</span></div>
@@ -1520,6 +1556,60 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
         } catch (_) {}
     }
 
+    function renderAcmeStatus(acme) {
+        const badgeEl = document.getElementById('acme-state-badge');
+        const detailEl = document.getElementById('acme-status-detail');
+        const enabledEl = document.getElementById('acme-enabled-cb');
+        const stagingEl = document.getElementById('acme-staging-cb');
+        const domainEl = document.getElementById('acme-domain-input');
+        const emailEl = document.getElementById('acme-email-input');
+        const provBtn = document.getElementById('acme-provision-btn');
+        if (!acme) {
+            if (badgeEl) {
+                badgeEl.className = 'badge badge-offline';
+                badgeEl.textContent = 'Unavailable (--no-tls)';
+            }
+            if (detailEl) detailEl.textContent = 'Start tether-server without --no-tls to use automatic Let\'s Encrypt HTTPS.';
+            return;
+        }
+        if (badgeEl) {
+            const st = acme.state || 'standby';
+            let cls = 'badge';
+            let label = st;
+            if (st === 'active') {
+                cls = 'badge';
+                label = acme.target_kind === 'ip' ? 'Trusted (Short-Lived IP)' : 'Trusted (Let\'s Encrypt)';
+            } else if (st === 'provisioning' || st === 'detecting_ip' || st === 'pending') {
+                cls = 'badge badge-group';
+                label = 'Provisioning...';
+            } else if (st === 'fallback_self_signed') {
+                cls = 'badge badge-warn';
+                label = 'Fallback (Self-Signed)';
+            } else if (st === 'disabled') {
+                cls = 'badge badge-offline';
+                label = 'Disabled';
+            } else {
+                cls = 'badge badge-offline';
+                label = 'Standby (Self-Signed)';
+            }
+            badgeEl.className = cls;
+            badgeEl.textContent = label;
+        }
+        if (detailEl) {
+            const methodHint = acme.tls_alpn01_ready
+                ? 'TLS-ALPN-01 ready on port 443 (no port 80 needed)'
+                : `HTTPS port ${acme.https_port || '?'} (HTTP-01 fallback on port ${acme.http_port || 80})`;
+            const targetText = acme.active_target ? ` • Target: ${acme.active_target}` : '';
+            detailEl.textContent = `${acme.detail || ''}${targetText} • ${methodHint}`;
+        }
+        const active = document.activeElement;
+        if (enabledEl && active !== enabledEl) enabledEl.checked = Boolean(acme.enabled);
+        if (stagingEl && active !== stagingEl) stagingEl.checked = Boolean(acme.staging);
+        if (domainEl && active !== domainEl) domainEl.value = acme.domain || '';
+        if (emailEl && active !== emailEl) emailEl.value = acme.email || '';
+        if (provBtn) provBtn.disabled = Boolean(acme.custom_cli_tls);
+    }
+
     async function loadTlsStatus() {
         try {
             const resp = await fetch('/api/tls/status');
@@ -1532,15 +1622,106 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
                     tlsEl.innerHTML = '<span class="badge badge-offline">HTTP Local (--no-tls)</span>';
                 } else {
                     const acmePart = d.acme_domain ? ` (${escapeHtml(d.acme_domain)})` : '';
-                    tlsEl.innerHTML = `<span class="badge">HTTPS TLS [${escapeHtml(d.mode || 'self-signed')}]${acmePart}</span> <span class="badge badge-group">Single-Port SNI Mux</span>`;
+                    const modeCls = d.mode === 'acme' ? 'badge badge-online' : 'badge';
+                    const modeLabel = d.mode === 'acme' ? 'Let\'s Encrypt Trusted' : (d.mode || 'self-signed');
+                    tlsEl.innerHTML = `<span class="${modeCls}">HTTPS TLS [${escapeHtml(modeLabel)}]${acmePart}</span> <span class="badge badge-group">Single-Port SNI Mux</span>`;
                 }
             }
             if (fpEl) {
-                fpEl.textContent = d.fingerprint_sha256
-                    ? d.fingerprint_sha256.slice(0, 32) + '...'
-                    : 'N/A (plaintext HTTP)';
+                if (d.fingerprint_sha256) {
+                    const expText = d.not_after_epoch
+                        ? ` • Expires ${new Date(d.not_after_epoch * 1000).toLocaleDateString()}`
+                        : '';
+                    fpEl.textContent = d.fingerprint_sha256.slice(0, 32) + '...' + expText;
+                } else {
+                    fpEl.textContent = 'N/A (plaintext HTTP)';
+                }
             }
+            renderAcmeStatus(d.acme || null);
         } catch (_) {}
+    }
+
+    async function saveAcmeConfig() {
+        const enabled = Boolean(document.getElementById('acme-enabled-cb')?.checked);
+        const staging = Boolean(document.getElementById('acme-staging-cb')?.checked);
+        const domain = (document.getElementById('acme-domain-input')?.value || '').trim();
+        const email = (document.getElementById('acme-email-input')?.value || '').trim();
+        const btn = document.getElementById('acme-save-btn');
+        if (btn) btn.disabled = true;
+        try {
+            const resp = await fetch('/api/tls/acme/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled, domain, email, staging })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+            if (data.acme) renderAcmeStatus(data.acme);
+            showToast(
+                'acme-toast',
+                true,
+                enabled
+                    ? `Saved Let's Encrypt settings (${domain || 'Auto Public IP'}). Background provisioning scheduled.`
+                    : 'Saved: Automatic Let\'s Encrypt disabled.'
+            );
+            await loadTlsStatus();
+            if (currentUserRole === 'admin') loadAuditLog();
+        } catch (err) {
+            showToast('acme-toast', false, 'Failed to save Let\'s Encrypt settings: ' + err.message);
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async function provisionAcmeNow() {
+        const enabled = Boolean(document.getElementById('acme-enabled-cb')?.checked);
+        const staging = Boolean(document.getElementById('acme-staging-cb')?.checked);
+        const domain = (document.getElementById('acme-domain-input')?.value || '').trim();
+        const email = (document.getElementById('acme-email-input')?.value || '').trim();
+        const btn = document.getElementById('acme-provision-btn');
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Provisioning...';
+        }
+        try {
+            const saveResp = await fetch('/api/tls/acme/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: true, domain, email, staging })
+            });
+            const saveData = await saveResp.json().catch(() => ({}));
+            if (!saveResp.ok) throw new Error(saveData.error || ('HTTP ' + saveResp.status));
+            if (!enabled) {
+                const cb = document.getElementById('acme-enabled-cb');
+                if (cb) cb.checked = true;
+            }
+
+            const resp = await fetch('/api/tls/acme/provision', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (data.acme) renderAcmeStatus(data.acme);
+            if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+            showToast(
+                'acme-toast',
+                true,
+                data.renewed
+                    ? 'Issued & hot-reloaded trusted Let\'s Encrypt certificate live!'
+                    : 'Let\'s Encrypt certificate is already active and up to date.'
+            );
+            await loadTlsStatus();
+            if (currentUserRole === 'admin') loadAuditLog();
+        } catch (err) {
+            showToast('acme-toast', false, err.message);
+            await loadTlsStatus();
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = 'Provision / Renew Now';
+            }
+        }
     }
 
     async function uploadTlsCertificate() {

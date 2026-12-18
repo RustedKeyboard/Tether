@@ -25,6 +25,10 @@ pub const BACKUP_ALLOWLIST: &[&str] = &[
     "audit.jsonl",
     "web_tls_cert.pem",
     "web_tls_key.pem",
+    "acme_config.json",
+    "acme_cert.pem",
+    "acme_key.pem",
+    "acme_account.pkcs8",
 ];
 
 fn now_epoch_secs() -> u64 {

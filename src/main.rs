@@ -14,7 +14,10 @@ mod updater;
 mod web_tls;
 mod ws_bridge;
 
-use acme::AcmeConfig;
+use acme::{
+    AcmeChallengeStore, AcmeManager, AcmePersistedConfig, UpdateAcmeConfigRequest,
+    ACME_TLS_ALPN_PROTO,
+};
 use agent_listener::{ActiveSessions, AgentUpdateProgress};
 use alerts::{AlertManager, AlertSettings};
 use audit::AuditLog;
@@ -193,21 +196,25 @@ struct Args {
     #[arg(long)]
     tls_key: Option<PathBuf>,
 
-    /// Enable automatic Let's Encrypt HTTPS certificate provisioning (HTTP-01) for this domain
+    /// Enable automatic Let's Encrypt HTTPS for this domain or public IP (overrides saved Web UI config)
     #[arg(long)]
     acme_domain: Option<String>,
 
-    /// Contact email for ACME / Let's Encrypt registration (required with --acme-domain)
+    /// Optional contact email for ACME / Let's Encrypt registration
     #[arg(long)]
     acme_email: Option<String>,
 
-    /// Port for ACME HTTP-01 challenge listener (default: 80)
+    /// Port for ACME HTTP-01 challenge listener fallback (default: 80)
     #[arg(long, default_value_t = 80)]
     acme_http_port: u16,
 
     /// Use Let's Encrypt Staging ACME directory (for testing without rate limits)
     #[arg(long, default_value_t = false)]
     acme_staging: bool,
+
+    /// Disable zero-config automatic Let's Encrypt HTTPS provisioning (stay on self-signed cert)
+    #[arg(long, default_value_t = false)]
+    no_auto_tls: bool,
 
     /// Run detached with no console window on Windows (used by auto-start persistence)
     #[arg(long, default_value_t = false)]
@@ -698,6 +705,7 @@ struct AppState {
     agent_bind_addr: String,
     tls_enabled: bool,
     web_tls: Option<Arc<ReloadableWebTls>>,
+    acme: Option<Arc<AcmeManager>>,
     runtime_cfg: ServerRuntimeConfig,
     settings_path: PathBuf,
     start_time: Instant,
@@ -776,6 +784,7 @@ impl AppState {
             agent_bind_addr,
             tls_enabled,
             web_tls,
+            acme: None,
             runtime_cfg,
             settings_path,
             start_time: Instant::now(),
@@ -792,6 +801,11 @@ impl AppState {
             device_meta,
             update_in_progress: AtomicBool::new(false),
         }
+    }
+
+    fn with_acme(mut self, acme: Option<Arc<AcmeManager>>) -> Self {
+        self.acme = acme;
+        self
     }
 
     fn persist_settings(&self, settings: &ServerSettings) {
@@ -1593,15 +1607,43 @@ async fn main() {
         }
     };
 
+    let custom_cli_tls = args.tls_cert.is_some() || args.tls_key.is_some();
+    let mut acme_cfg = AcmePersistedConfig::load_or_default(&args.data_dir);
+    if args.no_auto_tls {
+        acme_cfg.enabled = false;
+    }
+    if let Some(ref d) = args.acme_domain {
+        acme_cfg.enabled = true;
+        acme_cfg.domain = d.clone();
+    }
+    if let Some(ref e) = args.acme_email {
+        acme_cfg.email = e.clone();
+    }
+    if args.acme_http_port != 80 {
+        acme_cfg.http_port = args.acme_http_port;
+    }
+    if args.acme_staging {
+        acme_cfg.staging = true;
+    }
+    acme_cfg.sanitize();
+
+    let acme_boot_active = !args.no_tls && !custom_cli_tls && acme_cfg.enabled;
+    let acme_target_hint = if !acme_cfg.domain.is_empty() {
+        Some(acme_cfg.domain.as_str())
+    } else {
+        acme_cfg.last_target.as_deref()
+    };
+
     let web_tls = if args.no_tls {
         None
     } else {
-        match ReloadableWebTls::load_or_generate(
+        match ReloadableWebTls::load_or_generate_with_acme(
             &args.data_dir,
             http_addr,
             args.tls_cert.as_ref(),
             args.tls_key.as_ref(),
-            args.acme_domain.as_deref(),
+            acme_boot_active,
+            acme_target_hint,
         ) {
             Ok(mgr) => Some(mgr),
             Err(e) => {
@@ -1640,6 +1682,7 @@ async fn main() {
     let tls_enabled = web_tls.is_some();
     let scheme = if tls_enabled { "https" } else { "http" };
     let runtime_cfg = runtime_config_from_args(&args);
+    let acme_challenges = Arc::new(AcmeChallengeStore::default());
 
     let mut active_http_redirect_addr: Option<SocketAddr> = None;
     if let Some(redir_port) = args.http_redirect_port {
@@ -1650,11 +1693,6 @@ async fn main() {
                 "Note: --http-redirect-port {} matches --bind-addr port (same-port HTTP->HTTPS redirect is already active)",
                 redir_port
             );
-        } else if args.acme_domain.is_some() && args.acme_http_port == redir_port {
-            eprintln!(
-                "Warning: --http-redirect-port {} skipped because ACME HTTP-01 listener is using port {}",
-                redir_port, args.acme_http_port
-            );
         } else {
             let redir_bind = SocketAddr::new(local_http_addr.ip(), redir_port);
             match TcpListener::bind(redir_bind).await {
@@ -1663,8 +1701,15 @@ async fn main() {
                     active_http_redirect_addr = Some(bound);
                     let https_port = local_http_addr.port();
                     let fallback_addr = local_http_addr.to_string();
+                    let chal_for_redir = Arc::clone(&acme_challenges);
                     tokio::spawn(async move {
-                        run_http_redirect_server(redir_listener, https_port, fallback_addr).await;
+                        run_http_redirect_server(
+                            redir_listener,
+                            https_port,
+                            fallback_addr,
+                            Some(chal_for_redir),
+                        )
+                        .await;
                     });
                 }
                 Err(e) => {
@@ -1678,6 +1723,22 @@ async fn main() {
         }
     }
 
+    let acme_manager = web_tls.as_ref().map(|tls_mgr| {
+        let mgr = AcmeManager::new(
+            args.data_dir.clone(),
+            acme_cfg.clone(),
+            local_http_addr.port(),
+            local_http_addr.ip().is_loopback(),
+            active_http_redirect_addr.map(|a| a.port()),
+            custom_cli_tls,
+            Arc::clone(&acme_challenges),
+            Arc::clone(tls_mgr),
+            Arc::clone(&audit_log),
+        );
+        mgr.spawn_background_loop();
+        mgr
+    });
+
     println!("Tether Server v{}", SERVER_VERSION);
     println!("Web Dashboard:  {}://{}", scheme, local_http_addr);
     if let Some(ref tls_mgr) = web_tls {
@@ -1686,12 +1747,33 @@ async fn main() {
             "Dashboard TLS:  {} (single-port SNI agent multiplexing + HTTP->HTTPS auto-redirect enabled)",
             st.source
         );
+        if let Some(ref acme_mgr) = acme_manager {
+            let av = acme_mgr.status_view();
+            let method = if av.tls_alpn01_ready {
+                "TLS-ALPN-01 on port 443"
+            } else {
+                "HTTP-01 fallback on port 80"
+            };
+            println!(
+                "Let's Encrypt:  {} ({})",
+                if av.enabled {
+                    if av.domain.is_empty() {
+                        format!("auto-HTTPS enabled [auto public IP, {}]", method)
+                    } else {
+                        format!("auto-HTTPS enabled [domain '{}', {}]", av.domain, method)
+                    }
+                } else {
+                    "disabled".to_string()
+                },
+                av.detail
+            );
+        }
     } else {
         println!("Dashboard TLS:  disabled (--no-tls)");
     }
     if let Some(redir_addr) = active_http_redirect_addr {
         println!(
-            "HTTP Redirect:  http://{} -> https://<host>{}",
+            "HTTP Redirect:  http://{} -> https://<host>{} (+ ACME HTTP-01 challenge handler)",
             redir_addr,
             if local_http_addr.port() == 443 {
                 String::new()
@@ -1725,38 +1807,22 @@ async fn main() {
         client_templates.available_ids().join(", ")
     );
 
-    if let (Some(domain), Some(ref tls_mgr)) = (args.acme_domain.clone(), &web_tls) {
-        let email = args
-            .acme_email
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("admin@{}", domain));
-        acme::spawn_acme_manager(
-            AcmeConfig {
-                domain,
-                email,
-                http_port: args.acme_http_port,
-                staging: args.acme_staging,
-                data_dir: args.data_dir.clone(),
-            },
-            Arc::clone(tls_mgr),
+    let state = Arc::new(
+        AppState::new(
+            local_http_addr.to_string(),
+            local_agent_addr_str,
+            tls_enabled,
+            web_tls.clone(),
+            runtime_cfg,
+            &args.data_dir,
+            Arc::clone(&pki_store),
+            Arc::clone(&sessions),
+            client_templates,
+            auth_manager,
             Arc::clone(&audit_log),
-        );
-    }
-
-    let state = Arc::new(AppState::new(
-        local_http_addr.to_string(),
-        local_agent_addr_str,
-        tls_enabled,
-        web_tls.clone(),
-        runtime_cfg,
-        &args.data_dir,
-        Arc::clone(&pki_store),
-        Arc::clone(&sessions),
-        client_templates,
-        auth_manager,
-        Arc::clone(&audit_log),
-    ));
+        )
+        .with_acme(acme_manager),
+    );
 
     if let Some(agent_listener) = agent_listener {
         let agent_pki = Arc::clone(&pki_store);
@@ -1909,6 +1975,7 @@ async fn handle_plain_http_to_https_redirect(
     mut socket: tokio::net::TcpStream,
     https_port: u16,
     fallback_bind_addr: &str,
+    acme_challenges: Option<&AcmeChallengeStore>,
 ) {
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -1932,6 +1999,23 @@ async fn handle_plain_http_to_https_redirect(
     let method = parts.next().unwrap_or("GET");
     let raw_target = parts.next().unwrap_or("/");
     let is_head = method.eq_ignore_ascii_case("HEAD");
+
+    // Answer ACME HTTP-01 challenges directly on the redirect port (e.g. port 80) before redirecting.
+    if let Some(challenges) = acme_challenges {
+        if let Some(token) = raw_target.strip_prefix("/.well-known/acme-challenge/") {
+            let clean = token.split('?').next().unwrap_or(token).trim();
+            if let Some(key_auth) = challenges.get(clean) {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                    key_auth.len(),
+                    if is_head { "" } else { key_auth.as_str() }
+                );
+                let _ = time::timeout(Duration::from_secs(5), socket.write_all(resp.as_bytes())).await;
+                let _ = socket.shutdown().await;
+                return;
+            }
+        }
+    }
 
     let mut host_header: Option<&str> = None;
     for line in lines {
@@ -1964,6 +2048,7 @@ async fn run_http_redirect_server(
     listener: TcpListener,
     https_port: u16,
     fallback_bind_addr: String,
+    acme_challenges: Option<Arc<AcmeChallengeStore>>,
 ) {
     let active = Arc::new(AtomicUsize::new(0));
     loop {
@@ -1977,9 +2062,16 @@ async fn run_http_redirect_server(
                 }
                 let active_clone = Arc::clone(&active);
                 let fallback = fallback_bind_addr.clone();
+                let chal_clone = acme_challenges.clone();
                 tokio::spawn(async move {
                     let _ = socket.set_nodelay(true);
-                    handle_plain_http_to_https_redirect(socket, https_port, &fallback).await;
+                    handle_plain_http_to_https_redirect(
+                        socket,
+                        https_port,
+                        &fallback,
+                        chal_clone.as_deref(),
+                    )
+                    .await;
                     active_clone.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -2030,23 +2122,60 @@ async fn run_server(
                             let mut first = [0u8; 1];
                             match time::timeout(Duration::from_secs(10), socket.peek(&mut first)).await {
                                 Ok(Ok(1)) if first[0] != 0x16 => {
+                                    let chal = state_clone.acme.as_ref().map(|m| m.challenges());
                                     handle_plain_http_to_https_redirect(
                                         socket,
                                         local_https_port,
                                         &state_clone.bind_addr,
+                                        chal.as_deref(),
                                     )
                                     .await;
                                 }
                                 Ok(Ok(1)) => {
-                                    // Single-port SNI multiplexing: inspect ClientHello lazily.
-                                    // Agent SNIs (`grp-*.tether.internal`) route directly to mTLS 1.3;
-                                    // all browser hostnames route to the live-reloadable Web TLS config.
+                                    // Single-port SNI + ALPN multiplexing: inspect ClientHello lazily.
+                                    // 1. ALPN `acme-tls/1` routes directly to active ACME TLS-ALPN-01 challenge cert.
+                                    // 2. Agent SNIs (`grp-*.tether.internal`) route directly to mTLS 1.3.
+                                    // 3. All browser hostnames route to the live-reloadable Web TLS config.
                                     if let Ok(Ok(start_handshake)) = time::timeout(
                                         Duration::from_secs(10),
                                         LazyConfigAcceptor::new(Acceptor::default(), socket),
                                     )
                                     .await
                                     {
+                                        let is_acme_alpn = start_handshake
+                                            .client_hello()
+                                            .alpn()
+                                            .map(|mut protos| protos.any(|p| p == ACME_TLS_ALPN_PROTO))
+                                            .unwrap_or(false);
+                                        if is_acme_alpn {
+                                            let alpn_cfg = state_clone.acme.as_ref().and_then(|m| {
+                                                m.challenges().get_tls_alpn(
+                                                    start_handshake.client_hello().server_name(),
+                                                )
+                                            });
+                                            if let Some(cfg) = alpn_cfg {
+                                                if let Ok(Ok(mut tls_stream)) = time::timeout(
+                                                    Duration::from_secs(10),
+                                                    start_handshake.into_stream(cfg),
+                                                )
+                                                .await
+                                                {
+                                                    // RFC 8737: CA validates the presented cert during TLS handshake
+                                                    // and closes immediately; wait briefly then close cleanly.
+                                                    let mut scratch = [0u8; 16];
+                                                    let _ = time::timeout(
+                                                        Duration::from_secs(2),
+                                                        tls_stream.read(&mut scratch),
+                                                    )
+                                                    .await;
+                                                    let _ = tls_stream.shutdown().await;
+                                                }
+                                            }
+                                            state_clone
+                                                .active_connections
+                                                .fetch_sub(1, Ordering::SeqCst);
+                                            return;
+                                        }
                                         let maybe_group = start_handshake
                                             .client_hello()
                                             .server_name()
@@ -3671,8 +3800,21 @@ where
             }
         }
         ("GET" | "HEAD", "/api/tls/status") => {
+            let acme_view = state.acme.as_ref().map(|m| m.status_view());
             let body = if let Some(ref mgr) = state.web_tls {
-                serde_json::to_string(&mgr.status()).unwrap_or_else(|_| "{}".to_string())
+                let st = mgr.status();
+                serde_json::json!({
+                    "enabled": st.enabled,
+                    "mode": st.mode,
+                    "source": st.source,
+                    "fingerprint_sha256": st.fingerprint_sha256,
+                    "acme_domain": st.acme_domain,
+                    "not_before_epoch": st.not_before_epoch,
+                    "not_after_epoch": st.not_after_epoch,
+                    "last_updated_epoch": st.last_updated_epoch,
+                    "acme": acme_view,
+                })
+                .to_string()
             } else {
                 serde_json::json!({
                     "enabled": false,
@@ -3680,7 +3822,10 @@ where
                     "source": "disabled (--no-tls)",
                     "fingerprint_sha256": "",
                     "acme_domain": null,
+                    "not_before_epoch": null,
+                    "not_after_epoch": null,
                     "last_updated_epoch": 0,
+                    "acme": null,
                 })
                 .to_string()
             };
@@ -3695,6 +3840,145 @@ where
                 is_head,
             )
             .await;
+        }
+        ("POST", "/api/tls/acme/config") => {
+            let Some(ref acme_mgr) = state.acme else {
+                send_response(
+                    &mut socket,
+                    400,
+                    "Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"HTTPS TLS is not enabled on this server instance (restart without --no-tls)"}"#,
+                    settings_snapshot.security_headers,
+                    settings_snapshot.cors_enabled,
+                    false,
+                )
+                .await;
+                return;
+            };
+            match serde_json::from_str::<UpdateAcmeConfigRequest>(&req.body) {
+                Ok(parsed) => match acme_mgr.update_config(parsed) {
+                    Ok(av) => {
+                        state.audit.record(
+                            &actor,
+                            &peer_ip,
+                            "tls.acme_config_updated",
+                            if av.domain.is_empty() { "auto_ip" } else { &av.domain },
+                            "ok",
+                            &format!(
+                                "enabled={} staging={} http_port={}",
+                                av.enabled, av.staging, av.http_port
+                            ),
+                        );
+                        let tls_view = state.web_tls.as_ref().map(|m| m.status());
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "tls": tls_view,
+                            "acme": av,
+                        })
+                        .to_string();
+                        send_response(
+                            &mut socket,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            &body,
+                            settings_snapshot.security_headers,
+                            settings_snapshot.cors_enabled,
+                            false,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        send_response(
+                            &mut socket,
+                            400,
+                            "Bad Request",
+                            "application/json; charset=utf-8",
+                            &serde_json::json!({ "error": e }).to_string(),
+                            settings_snapshot.security_headers,
+                            settings_snapshot.cors_enabled,
+                            false,
+                        )
+                        .await;
+                    }
+                },
+                Err(e) => {
+                    send_response(
+                        &mut socket,
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        &serde_json::json!({ "error": format!("Invalid JSON: {}", e) }).to_string(),
+                        settings_snapshot.security_headers,
+                        settings_snapshot.cors_enabled,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/api/tls/acme/provision") => {
+            let Some(ref acme_mgr) = state.acme else {
+                send_response(
+                    &mut socket,
+                    400,
+                    "Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"HTTPS TLS is not enabled on this server instance (restart without --no-tls)"}"#,
+                    settings_snapshot.security_headers,
+                    settings_snapshot.cors_enabled,
+                    false,
+                )
+                .await;
+                return;
+            };
+            match acme_mgr.run_check_once(true, true).await {
+                Ok(renewed) => {
+                    let tls_view = state.web_tls.as_ref().map(|m| m.status());
+                    let av = acme_mgr.status_view();
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "renewed": renewed,
+                        "tls": tls_view,
+                        "acme": av,
+                    })
+                    .to_string();
+                    send_response(
+                        &mut socket,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        settings_snapshot.security_headers,
+                        settings_snapshot.cors_enabled,
+                        false,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let tls_view = state.web_tls.as_ref().map(|m| m.status());
+                    let av = acme_mgr.status_view();
+                    let body = serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                        "tls": tls_view,
+                        "acme": av,
+                    })
+                    .to_string();
+                    send_response(
+                        &mut socket,
+                        400,
+                        "Bad Request",
+                        "application/json; charset=utf-8",
+                        &body,
+                        settings_snapshot.security_headers,
+                        settings_snapshot.cors_enabled,
+                        false,
+                    )
+                    .await;
+                }
+            }
         }
         ("POST", "/api/tls/upload") => {
             let Some(ref mgr) = state.web_tls else {
@@ -3722,6 +4006,9 @@ where
                     "web_tls_key.pem",
                 ) {
                     Ok(st) => {
+                        if let Some(ref acme_mgr) = state.acme {
+                            acme_mgr.disable_for_custom_upload();
+                        }
                         state.audit.record(
                             &actor,
                             &peer_ip,
@@ -4961,7 +5248,9 @@ fn route_policy(method: &str, path: &str) -> RoutePolicy {
         | ("POST", "/api/server/update/upload")
         | ("POST", "/api/alerts/test")
         | ("GET" | "HEAD", "/api/audit")
-        | ("POST", "/api/tls/upload") => RoutePolicy::Require(Role::Admin),
+        | ("POST", "/api/tls/upload")
+        | ("POST", "/api/tls/acme/config")
+        | ("POST", "/api/tls/acme/provision") => RoutePolicy::Require(Role::Admin),
         ("PUT" | "DELETE", p) if p.starts_with("/api/users/") => RoutePolicy::Require(Role::Admin),
         ("DELETE", p) if p.starts_with("/api/keys/groups/") => RoutePolicy::Require(Role::Admin),
         ("DELETE", p) if p.starts_with("/api/keys/clients/") => RoutePolicy::Require(Role::Admin),
@@ -9859,7 +10148,7 @@ mod tests {
         let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let redir_addr = redir_listener.local_addr().unwrap();
         tokio::spawn(async move {
-            run_http_redirect_server(redir_listener, 443, "0.0.0.0:443".to_string()).await;
+            run_http_redirect_server(redir_listener, 443, "0.0.0.0:443".to_string(), None).await;
         });
         let redir_resp = send_raw(
             redir_addr,
@@ -10333,5 +10622,292 @@ mod tests {
         assert!(names.contains(&"PC-ALPHA"));
         assert!(names.contains(&"PC-GAMMA"));
         assert!(names.contains(&"PC-EPSILON"));
+    }
+
+    #[derive(Debug)]
+    struct TestAcceptAnyServerCert;
+
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls_pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+            _server_name: &rustls_pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls_pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls_pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls_pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_alpn01_single_port_handshake_and_http01_redirect_coexistence() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "tether_acme_alpn_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_addr = https_listener.local_addr().unwrap();
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+
+        let master_key = Arc::new(MasterKey::load_or_create(&temp_dir).unwrap());
+        let pki = Arc::new(RwLock::new(
+            PkiStore::load_or_create(&temp_dir, Arc::clone(&master_key)).unwrap(),
+        ));
+        let auth = Arc::new(AuthManager::load_or_create(&temp_dir, Arc::clone(&master_key)).unwrap());
+        let (admin_token, _) = auth
+            .setup_admin("admin", "TestAdminPass123!", "127.0.0.1", None)
+            .unwrap();
+        let admin_cookie = format!("tether_session={}", admin_token);
+        let audit = Arc::new(AuditLog::open(&temp_dir).unwrap());
+        let templates = Arc::new(ClientTemplateRegistry::from_single(
+            ClientTarget::host_default(),
+            Arc::new(test_host_client_template().to_vec()),
+        ));
+        let sessions = Arc::new(ActiveSessions::with_data_dir(&temp_dir));
+        let web_tls = ReloadableWebTls::load_or_generate_with_acme(
+            &temp_dir,
+            https_addr,
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let challenges = Arc::new(AcmeChallengeStore::default());
+        let acme_mgr = AcmeManager::new(
+            temp_dir.clone(),
+            AcmePersistedConfig::default(),
+            443,
+            true,
+            Some(redir_addr.port()),
+            false,
+            Arc::clone(&challenges),
+            Arc::clone(&web_tls),
+            Arc::clone(&audit),
+        );
+
+        let runtime_cfg = ServerRuntimeConfig {
+            bind_addr: https_addr.to_string(),
+            agent_bind_addr: "none".to_string(),
+            http_redirect_port: Some(redir_addr.port()),
+            data_dir: temp_dir.clone(),
+            no_tls: false,
+            tls_cert: None,
+            tls_key: None,
+            client_templates_dir: None,
+        };
+        let state = Arc::new(
+            AppState::new(
+                https_addr.to_string(),
+                https_addr.to_string(),
+                true,
+                Some(Arc::clone(&web_tls)),
+                runtime_cfg,
+                &temp_dir,
+                pki,
+                sessions,
+                templates,
+                auth,
+                audit,
+            )
+            .with_acme(Some(Arc::clone(&acme_mgr))),
+        );
+
+        let run_tls = Arc::clone(&web_tls);
+        let run_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            run_server(https_listener, Some(run_tls), run_state).await;
+        });
+
+        let redir_chal = Arc::clone(&challenges);
+        tokio::spawn(async move {
+            run_http_redirect_server(
+                redir_listener,
+                https_addr.port(),
+                https_addr.to_string(),
+                Some(redir_chal),
+            )
+            .await;
+        });
+
+        // 1. Register an RFC 8738 IP TLS-ALPN-01 challenge for 107.174.158.3
+        let target_ip = "107.174.158.3";
+        let sni_arpa = acme::tls_alpn_sni_for_target(target_ip);
+        let alpn_cfg = acme::build_tls_alpn01_server_config(target_ip, "tok_xyz.thumb_123").unwrap();
+        challenges.insert_tls_alpn(sni_arpa.clone(), alpn_cfg);
+
+        // Connect with ALPN = "acme-tls/1" and reverse-arpa SNI
+        #[allow(deprecated)]
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestAcceptAnyServerCert))
+        .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![ACME_TLS_ALPN_PROTO.to_vec()];
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = tokio::net::TcpStream::connect(https_addr).await.unwrap();
+        let sni = rustls_pki_types::ServerName::try_from(sni_arpa.clone()).unwrap();
+        let tls_stream = connector.connect(sni, tcp).await.unwrap();
+        let (_, conn) = tls_stream.get_ref();
+        assert_eq!(conn.alpn_protocol(), Some(ACME_TLS_ALPN_PROTO));
+        let peer_certs = conn.peer_certificates().expect("peer validation cert");
+        assert_eq!(peer_certs.len(), 1);
+        // OID 1.3.6.1.5.5.7.1.31 (id-pe-acmeIdentifier) DER encoding: 06 08 2b 06 01 05 05 07 01 1f
+        let acme_oid_der: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
+        assert!(
+            peer_certs[0]
+                .as_ref()
+                .windows(acme_oid_der.len())
+                .any(|w| w == acme_oid_der),
+            "TLS-ALPN-01 cert must contain id-pe-acmeIdentifier OID"
+        );
+        drop(tls_stream);
+        challenges.remove_tls_alpn(&sni_arpa);
+
+        // 2. HTTP redirect port answers ACME HTTP-01 challenges AND still 301-redirects normal requests
+        challenges.insert("tok_http01".to_string(), "tok_http01.thumb_123".to_string());
+        let chal_resp = send_raw(
+            redir_addr,
+            "GET /.well-known/acme-challenge/tok_http01 HTTP/1.1\r\nHost: 107.174.158.3\r\n\r\n",
+        );
+        assert!(chal_resp.starts_with("HTTP/1.1 200 OK\r\n"), "chal_resp={}", chal_resp);
+        assert!(chal_resp.ends_with("tok_http01.thumb_123"), "chal_resp={}", chal_resp);
+
+        let normal_redir = send_raw(
+            redir_addr,
+            "GET /dashboard HTTP/1.1\r\nHost: 107.174.158.3\r\n\r\n",
+        );
+        assert!(
+            normal_redir.starts_with("HTTP/1.1 301 Moved Permanently\r\n"),
+            "normal_redir={}",
+            normal_redir
+        );
+
+        // 3. Normal HTTPS API still works on the same listener, and ACME config endpoints persist & validate
+        #[allow(deprecated)]
+        let https_client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestAcceptAnyServerCert))
+        .with_no_client_auth();
+        let https_conn = tokio_rustls::TlsConnector::from(Arc::new(https_client_cfg));
+
+        async fn https_req(
+            conn: &tokio_rustls::TlsConnector,
+            addr: SocketAddr,
+            raw_req: &str,
+        ) -> String {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let sni = rustls_pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+            let mut stream = conn.connect(sni, tcp).await.unwrap();
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut out = Vec::new();
+            let _ = time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let status_resp = https_req(
+            &https_conn,
+            https_addr,
+            &format!("GET /api/tls/status HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nConnection: close\r\n\r\n", admin_cookie),
+        )
+        .await;
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK\r\n"), "status_resp={}", status_resp);
+        let st_json: serde_json::Value =
+            serde_json::from_str(status_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(st_json["not_after_epoch"].as_u64().unwrap_or(0) > 1_700_000_000);
+        assert_eq!(st_json["acme"]["enabled"].as_bool(), Some(true));
+        assert_eq!(st_json["acme"]["tls_alpn01_ready"].as_bool(), Some(true));
+
+        // Reject private IP in /api/tls/acme/config
+        let bad_body = r#"{"enabled":true,"domain":"192.168.1.5","email":"","staging":false}"#;
+        let bad_resp = https_req(
+            &https_conn,
+            https_addr,
+            &format!(
+                "POST /api/tls/acme/config HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                admin_cookie, bad_body.len(), bad_body
+            ),
+        )
+        .await;
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "bad_resp={}", bad_resp);
+
+        // Save valid domain config and confirm persistence to acme_config.json
+        let ok_body = r#"{"enabled":true,"domain":"tether.example.com","email":"ops@example.com","staging":true}"#;
+        let ok_resp = https_req(
+            &https_conn,
+            https_addr,
+            &format!(
+                "POST /api/tls/acme/config HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                admin_cookie, ok_body.len(), ok_body
+            ),
+        )
+        .await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "ok_resp={}", ok_resp);
+        let persisted = AcmePersistedConfig::load_or_default(&temp_dir);
+        assert_eq!(persisted.domain, "tether.example.com");
+        assert_eq!(persisted.email, "ops@example.com");
+        assert!(persisted.staging);
+
+        // Manual PEM upload pauses automatic Let's Encrypt so custom certs aren't overwritten
+        let (up_cert, up_key) = web_tls::generate_self_signed_web_cert(https_addr.ip()).unwrap();
+        let up_body = serde_json::json!({ "cert_pem": up_cert, "key_pem": up_key }).to_string();
+        let up_resp = https_req(
+            &https_conn,
+            https_addr,
+            &format!(
+                "POST /api/tls/upload HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                admin_cookie, up_body.len(), up_body
+            ),
+        )
+        .await;
+        assert!(up_resp.starts_with("HTTP/1.1 200 OK\r\n"), "up_resp={}", up_resp);
+        assert!(!acme_mgr.status_view().enabled);
+        assert!(!AcmePersistedConfig::load_or_default(&temp_dir).enabled);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

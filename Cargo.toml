@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "tether"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2021"
 description = "Zero-trust, Ed25519-pinned multi-OS fleet control and remote desktop server in Rust"
 authors = ["RustedKeyboard"]
