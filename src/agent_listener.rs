@@ -5,15 +5,15 @@ use crate::jobs::JobStore;
 use crate::pki::PkiStore;
 use tether_common::{
     parse_group_id_from_sni, read_frame, sha256_hex, write_frame, ClientMessage, DesktopCodec,
-    FrameType, ScriptShell, ServerMessage, SystemTelemetry, WireFrame, FILE_CHUNK_SIZE,
-    FILE_FLAG_DATA, FILE_FLAG_EOF,
+    FrameType, ScriptShell, ServerMessage, SystemTelemetry, WireFrame, DESKTOP_WIRE_CODEC_H264,
+    FILE_CHUNK_SIZE, FILE_FLAG_DATA, FILE_FLAG_EOF,
 };
 use rustls::server::Acceptor;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
@@ -57,7 +57,10 @@ pub struct CachedThumbnail {
 
 struct ViewerSlot {
     viewer_id: u64,
-    tx: mpsc::Sender<WireFrame>,
+    ctrl_tx: mpsc::Sender<WireFrame>,
+    video_tx: mpsc::Sender<WireFrame>,
+    h264_needs_keyframe: Arc<AtomicBool>,
+    last_kf_request: Arc<Mutex<Option<Instant>>>,
 }
 
 pub struct ActiveSession {
@@ -107,7 +110,8 @@ pub struct ViewerAttachment {
     pub permissions: Vec<String>,
     pub viewer_id: u64,
     pub to_agent_tx: mpsc::Sender<WireFrame>,
-    pub from_agent_rx: mpsc::Receiver<WireFrame>,
+    pub from_agent_ctrl_rx: mpsc::Receiver<WireFrame>,
+    pub from_agent_video_rx: mpsc::Receiver<WireFrame>,
     viewer_slot: Arc<Mutex<Option<ViewerSlot>>>,
 }
 
@@ -522,9 +526,17 @@ impl ActiveSessions {
         let guard = self.sessions.lock().ok()?;
         let sess = guard.get(client_key_id)?;
         let viewer_id = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = mpsc::channel::<WireFrame>(128);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<WireFrame>(128);
+        // Shallow video queue prevents multi-second bufferbloat on slower viewer links.
+        let (video_tx, video_rx) = mpsc::channel::<WireFrame>(4);
         if let Ok(mut slot) = sess.viewer.lock() {
-            *slot = Some(ViewerSlot { viewer_id, tx });
+            *slot = Some(ViewerSlot {
+                viewer_id,
+                ctrl_tx,
+                video_tx,
+                h264_needs_keyframe: Arc::new(AtomicBool::new(false)),
+                last_kf_request: Arc::new(Mutex::new(None)),
+            });
         }
         Some(ViewerAttachment {
             client_key_id: sess.client_key_id.clone(),
@@ -536,7 +548,8 @@ impl ActiveSessions {
             permissions: sess.permissions.clone(),
             viewer_id,
             to_agent_tx: sess.to_agent_tx.clone(),
-            from_agent_rx: rx,
+            from_agent_ctrl_rx: ctrl_rx,
+            from_agent_video_rx: video_rx,
             viewer_slot: Arc::clone(&sess.viewer),
         })
     }
@@ -905,7 +918,9 @@ pub async fn handle_agent_accepted_client_hello(
         }
     }
 
-    let (mut reader, mut writer) = tokio::io::split(tls_stream);
+    let (raw_reader, raw_writer) = tokio::io::split(tls_stream);
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, raw_reader);
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, raw_writer);
 
     // Step 4: Expect Hello control frame immediately.
     let hello_frame = match time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)).await {
@@ -1202,16 +1217,16 @@ pub async fn handle_agent_accepted_client_hello(
                             );
                         }
                         Ok(_) => {
-                            forward_to_viewer(&viewer_slot, frame, false).await;
+                            forward_ctrl_to_viewer(&viewer_slot, frame).await;
                         }
                         Err(_) => {}
                     }
                 }
                 FrameType::DesktopFrame => {
-                    forward_to_viewer(&viewer_slot, frame, true).await;
+                    forward_video_to_viewer(&viewer_slot, &to_agent_tx, frame);
                 }
                 FrameType::TerminalData | FrameType::FileChunk | FrameType::UpdateChunk => {
-                    forward_to_viewer(&viewer_slot, frame, false).await;
+                    forward_ctrl_to_viewer(&viewer_slot, frame).await;
                 }
             },
             Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
@@ -1240,20 +1255,89 @@ pub async fn handle_agent_accepted_client_hello(
     );
 }
 
-async fn forward_to_viewer(
-    viewer_slot: &Arc<Mutex<Option<ViewerSlot>>>,
-    frame: WireFrame,
-    droppable: bool,
-) {
+async fn forward_ctrl_to_viewer(viewer_slot: &Arc<Mutex<Option<ViewerSlot>>>, frame: WireFrame) {
     let tx_opt = viewer_slot
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|v| v.tx.clone()));
+        .and_then(|g| g.as_ref().map(|v| v.ctrl_tx.clone()));
     if let Some(tx) = tx_opt {
-        if droppable {
-            let _ = tx.try_send(frame);
-        } else {
-            let _ = tx.send(frame).await;
+        let _ = tx.send(frame).await;
+    }
+}
+
+fn forward_video_to_viewer(
+    viewer_slot: &Arc<Mutex<Option<ViewerSlot>>>,
+    to_agent_tx: &mpsc::Sender<WireFrame>,
+    frame: WireFrame,
+) {
+    let slot_info = viewer_slot.lock().ok().and_then(|g| {
+        g.as_ref().map(|v| {
+            (
+                v.video_tx.clone(),
+                Arc::clone(&v.h264_needs_keyframe),
+                Arc::clone(&v.last_kf_request),
+            )
+        })
+    });
+    let (video_tx, h264_needs_kf, last_kf_req) = match slot_info {
+        Some(v) => v,
+        None => return,
+    };
+
+    let (session_id, codec, is_key) = if frame.payload.len() >= 6 {
+        let sid = u32::from_be_bytes([
+            frame.payload[0],
+            frame.payload[1],
+            frame.payload[2],
+            frame.payload[3],
+        ]);
+        (sid, frame.payload[4], (frame.payload[5] & 1) != 0)
+    } else {
+        (0, 0, false)
+    };
+
+    let request_kf = || {
+        if session_id == 0 {
+            return;
         }
+        let should_send = match last_kf_req.lock() {
+            Ok(mut guard) => {
+                let allow = guard
+                    .map(|t| t.elapsed() >= Duration::from_millis(400))
+                    .unwrap_or(true);
+                if allow {
+                    *guard = Some(Instant::now());
+                }
+                allow
+            }
+            Err(_) => false,
+        };
+        if should_send {
+            if let Ok(req) =
+                WireFrame::control(&ServerMessage::DesktopRequestKeyframe { session_id })
+            {
+                let _ = to_agent_tx.try_send(req);
+            }
+        }
+    };
+
+    if codec == DESKTOP_WIRE_CODEC_H264 {
+        if is_key {
+            if video_tx.try_send(frame).is_ok() {
+                h264_needs_kf.store(false, Ordering::Relaxed);
+            } else {
+                h264_needs_kf.store(true, Ordering::Relaxed);
+                request_kf();
+            }
+        } else if h264_needs_kf.load(Ordering::Relaxed) {
+            // Drop stale delta frames while waiting for recovery IDR keyframe.
+            request_kf();
+        } else if video_tx.try_send(frame).is_err() {
+            h264_needs_kf.store(true, Ordering::Relaxed);
+            request_kf();
+        }
+    } else if video_tx.try_send(frame).is_err() && !is_key {
+        // Dropped a JPEG dirty-tile delta frame: ask for a fresh full frame so no tile stays stale.
+        request_kf();
     }
 }

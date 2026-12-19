@@ -16,9 +16,9 @@ use windows_sys::Win32::Foundation::{
 };
 #[cfg(feature = "desktop")]
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityIdentification,
@@ -585,12 +585,174 @@ pub fn sync_thread_to_input_desktop_detailed() -> DesktopSyncStatus {
     status
 }
 
-/// Captures a screen rectangle directly via Win32 GDI (`GetDC(NULL)` + `BitBlt(SRCCOPY | CAPTUREBLT)`),
-/// returning tightly packed RGBA pixels (`width * height * 4`).
-/// Unlike `xcap`'s `GetWindowDC(GetDesktopWindow())`, this explicitly validates every GDI handle,
-/// captures layered/translucent windows (`CAPTUREBLT`), and works reliably on `WinSta0\Winlogon`.
+/// Persistent Win32 GDI capturer backed by a reusable top-down 32-bit `CreateDIBSection`.
+/// Eliminates per-frame `CreateCompatibleBitmap`/`GetDIBits` allocations, zero-fills,
+/// and BGRA->RGBA pixel swaps while acquiring a fresh screen DC per frame so display
+/// sleep, resolution changes, or desktop switches never leave a stale screen DC handle.
+/// Uses `SRCCOPY` first to avoid DWM's slow `CAPTUREBLT` stall, automatically falling
+/// back to `SRCCOPY | CAPTUREBLT` only if `SRCCOPY` fails.
 #[cfg(feature = "desktop")]
-pub fn capture_rect_win32_gdi(
+pub struct Win32GdiCapturer {
+    hdc_mem: HDC,
+    hbitmap: HBITMAP,
+    prev_obj: HGDIOBJ,
+    bits_ptr: *const u8,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(feature = "desktop")]
+impl Win32GdiCapturer {
+    pub fn new(width: u32, height: u32) -> Result<Self, (u32, String)> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err((0, format!("Invalid capture dimensions {}x{}", width, height)));
+        }
+        unsafe {
+            let hdc_screen = GetDC(null_mut());
+            if hdc_screen.is_null() {
+                let err = GetLastError();
+                return Err((
+                    if err == 0 { ERROR_INVALID_HANDLE } else { err },
+                    format!("GetDC(NULL) failed (Win32 error {})", err),
+                ));
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            if hdc_mem.is_null() {
+                let err = GetLastError();
+                ReleaseDC(null_mut(), hdc_screen);
+                return Err((err, format!("CreateCompatibleDC failed (Win32 error {})", err)));
+            }
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+
+            let mut bits_raw: *mut core::ffi::c_void = null_mut();
+            let hbitmap = CreateDIBSection(
+                hdc_screen,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_raw,
+                null_mut(),
+                0,
+            );
+            ReleaseDC(null_mut(), hdc_screen);
+            if hbitmap.is_null() || bits_raw.is_null() {
+                let err = GetLastError();
+                if !hbitmap.is_null() {
+                    DeleteObject(hbitmap as HGDIOBJ);
+                }
+                DeleteDC(hdc_mem);
+                return Err((
+                    if err == 0 { ERROR_INVALID_HANDLE } else { err },
+                    format!("CreateDIBSection({}x{}) failed (Win32 error {})", width, height, err),
+                ));
+            }
+
+            let prev_obj = SelectObject(hdc_mem, hbitmap as HGDIOBJ);
+            if prev_obj.is_null() {
+                let err = GetLastError();
+                DeleteObject(hbitmap as HGDIOBJ);
+                DeleteDC(hdc_mem);
+                return Err((err, format!("SelectObject failed (Win32 error {})", err)));
+            }
+
+            Ok(Self {
+                hdc_mem,
+                hbitmap,
+                prev_obj,
+                bits_ptr: bits_raw as *const u8,
+                width,
+                height,
+            })
+        }
+    }
+
+    #[inline]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Blits the screen rectangle `(x, y, width, height)` directly into the DIBSection memory.
+    /// Read the captured pixels afterward with [`Self::as_bgra_slice`].
+    pub fn capture_into_dib(&mut self, x: i32, y: i32) -> Result<(), (u32, String)> {
+        unsafe {
+            let hdc_screen = GetDC(null_mut());
+            if hdc_screen.is_null() {
+                let err = GetLastError();
+                return Err((
+                    if err == 0 { ERROR_INVALID_HANDLE } else { err },
+                    format!("GetDC(NULL) failed (Win32 error {})", err),
+                ));
+            }
+            let w = self.width as i32;
+            let h = self.height as i32;
+            let mut blt_ok = BitBlt(self.hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
+            if blt_ok == 0 {
+                blt_ok = BitBlt(
+                    self.hdc_mem,
+                    0,
+                    0,
+                    w,
+                    h,
+                    hdc_screen,
+                    x,
+                    y,
+                    SRCCOPY | CAPTUREBLT,
+                );
+            }
+            let err = if blt_ok == 0 { GetLastError() } else { 0 };
+            ReleaseDC(null_mut(), hdc_screen);
+            if blt_ok == 0 {
+                return Err((
+                    if err == 0 { ERROR_INVALID_HANDLE } else { err },
+                    format!("BitBlt failed (Win32 error {})", err),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Returns a zero-copy view of the DIBSection's top-down 32-bit BGRA pixel buffer.
+    #[inline]
+    pub fn as_bgra_slice(&self) -> &[u8] {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        unsafe { std::slice::from_raw_parts(self.bits_ptr, len) }
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl Drop for Win32GdiCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdc_mem.is_null() && !self.prev_obj.is_null() {
+                SelectObject(self.hdc_mem, self.prev_obj);
+            }
+            if !self.hbitmap.is_null() {
+                DeleteObject(self.hbitmap as HGDIOBJ);
+            }
+            if !self.hdc_mem.is_null() {
+                DeleteDC(self.hdc_mem);
+            }
+        }
+    }
+}
+
+/// Captures a screen rectangle directly via Win32 GDI (`GetDC(NULL)` + `BitBlt`),
+/// returning tightly packed BGRA pixels (`width * height * 4`) with no channel-swap overhead.
+#[cfg(feature = "desktop")]
+pub fn capture_rect_win32_bgra(
     x: i32,
     y: i32,
     width: u32,
@@ -667,9 +829,9 @@ pub fn capture_rect_win32_gdi(
             return Err((err, format!("SelectObject failed (Win32 error {})", err)));
         }
 
-        let mut blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT);
+        let mut blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
         if blt_ok == 0 {
-            blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
+            blt_ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT);
         }
         if blt_ok == 0 {
             let err = GetLastError();
@@ -712,20 +874,15 @@ pub fn capture_rect_win32_gdi(
             return Err((err, format!("GetDIBits failed (Win32 error {})", err)));
         }
 
-        // Convert BGRA -> RGBA with opaque alpha.
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
         Ok(buf)
     }
 }
 
 /// Captures a screen rectangle on a brand-new OS thread with no prior USER/GDI desktop
 /// affinity, ensuring `SetThreadDesktop` cannot fail with `ERROR_BUSY` when switching
-/// between `WinSta0\Default` and `WinSta0\Winlogon`.
+/// between `WinSta0\Default` and `WinSta0\Winlogon`. Returns BGRA pixels.
 #[cfg(feature = "desktop")]
-pub fn capture_rect_on_fresh_desktop_thread(
+pub fn capture_rect_on_fresh_desktop_thread_bgra(
     x: i32,
     y: i32,
     width: u32,
@@ -741,7 +898,7 @@ pub fn capture_rect_on_fresh_desktop_thread(
                     "OpenInputDesktop denied (secure desktop active)".to_string(),
                 ));
             }
-            capture_rect_win32_gdi(x, y, width, height)
+            capture_rect_win32_bgra(x, y, width, height)
         })
         .map_err(|e| (0, format!("Failed to spawn capture thread: {}", e)))?;
 

@@ -25,7 +25,7 @@ use tether_common::{
 use rustls::crypto::ring::default_provider;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use terminal::TerminalManager;
@@ -461,7 +461,9 @@ async fn run_session(
         }
     };
 
-    let (mut reader, mut writer) = tokio::io::split(tls_stream);
+    let (raw_reader, raw_writer) = tokio::io::split(tls_stream);
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, raw_reader);
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, raw_writer);
 
     // Send Hello frame immediately after mTLS 1.3 handshake succeeds.
     let hello = ClientMessage::Hello {
@@ -608,9 +610,10 @@ async fn run_session(
     }
 
     // Spawn dedicated writer task with high-priority (control/terminal/file/heartbeat)
-    // and low-priority (droppable desktop video) queues so input & terminal never stall.
+    // and low-priority (droppable desktop video, shallow queue for minimum latency) queues
+    // so input & terminal never stall and video never builds up seconds of bufferbloat.
     let (high_tx, mut high_rx) = mpsc::channel::<WireFrame>(256);
-    let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(8);
+    let (video_tx, mut video_rx) = mpsc::channel::<WireFrame>(4);
 
     let writer_handle = tokio::spawn(async move {
         loop {
@@ -661,13 +664,17 @@ async fn run_session(
         }
     });
 
-    // Background JPEG thumbnail capture task (refreshes at server-configured interval)
+    // Background JPEG thumbnail capture task (refreshes at server-configured interval,
+    // paused automatically while an interactive Remote Desktop stream is active so it
+    // never competes for GDI capture locks or video bandwidth).
     let thumb_interval = Arc::new(AtomicU64::new(initial_thumb_interval_secs));
     let thumb_notify = Arc::new(Notify::new());
+    let desktop_streaming_active = Arc::new(AtomicBool::new(false));
     #[cfg(feature = "desktop")]
     let thumb_handle = {
         let thumb_interval_task = Arc::clone(&thumb_interval);
         let thumb_notify_task = Arc::clone(&thumb_notify);
+        let thumb_streaming_active = Arc::clone(&desktop_streaming_active);
         let thumb_video_tx = video_tx.clone();
         tokio::spawn(async move {
             loop {
@@ -676,18 +683,22 @@ async fn run_session(
                     thumb_notify_task.notified().await;
                     continue;
                 }
-                let captured =
-                    tokio::task::spawn_blocking(|| capture_primary_thumbnail_jpeg(480, 62))
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok());
-                if let Some(jpeg_bytes) = captured {
-                    let frame = WireFrame {
-                        frame_type: FrameType::Thumbnail,
-                        payload: jpeg_bytes,
-                    };
-                    if thumb_video_tx.send(frame).await.is_err() {
-                        break;
+                if !thumb_streaming_active.load(Ordering::SeqCst) {
+                    let captured =
+                        tokio::task::spawn_blocking(|| capture_primary_thumbnail_jpeg(480, 62))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok());
+                    if let Some(jpeg_bytes) = captured {
+                        if !thumb_streaming_active.load(Ordering::SeqCst) {
+                            let frame = WireFrame {
+                                frame_type: FrameType::Thumbnail,
+                                payload: jpeg_bytes,
+                            };
+                            if thumb_video_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 let wait_secs = thumb_interval_task.load(Ordering::SeqCst);
@@ -774,6 +785,7 @@ async fn run_session(
                             codec,
                             quality,
                             fps,
+                            max_width,
                         } => {
                             if let Some(prev) = active_desktop.take() {
                                 prev.stop();
@@ -793,7 +805,10 @@ async fn run_session(
                                 monitor_index,
                                 codec: chosen_codec,
                                 quality: quality.clamp(30, 95),
-                                fps: fps.clamp(2, 30),
+                                fps: fps.clamp(2, 60),
+                                max_width: desktop::normalize_max_width(
+                                    max_width.unwrap_or(desktop::DEFAULT_MAX_WIDTH),
+                                ),
                                 force_keyframe: true,
                             };
                             active_desktop = Some(start_desktop_capture(
@@ -802,6 +817,7 @@ async fn run_session(
                                 high_tx.clone(),
                                 video_tx.clone(),
                                 Arc::clone(&active_monitor_bounds),
+                                Arc::clone(&desktop_streaming_active),
                             ));
                         }
                         ServerMessage::DesktopUpdate {
@@ -810,10 +826,11 @@ async fn run_session(
                             codec,
                             quality,
                             fps,
+                            max_width,
                         } => {
                             if let Some(ref d) = active_desktop {
                                 if d.session_id == session_id {
-                                    d.update(monitor_index, codec, quality, fps);
+                                    d.update(monitor_index, codec, quality, fps, max_width);
                                 }
                             }
                         }

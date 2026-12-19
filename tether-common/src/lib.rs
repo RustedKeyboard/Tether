@@ -458,11 +458,27 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     let mut header = [0u8; 5];
     header[0] = frame.frame_type as u8;
     header[1..5].copy_from_slice(&(frame.payload.len() as u32).to_be_bytes());
-    writer
-        .write_all(&header)
-        .await
-        .map_err(|e| format!("Write frame header failed: {}", e))?;
-    if !frame.payload.is_empty() {
+    if frame.payload.is_empty() {
+        writer
+            .write_all(&header)
+            .await
+            .map_err(|e| format!("Write frame header failed: {}", e))?;
+    } else if frame.payload.len() <= 4091 {
+        // Coalesce small frames (control JSON, input events, acks) into one single write
+        // so TLS/TCP never emits a separate 5-byte header record.
+        let mut stack_buf = [0u8; 4096];
+        let total = 5 + frame.payload.len();
+        stack_buf[..5].copy_from_slice(&header);
+        stack_buf[5..total].copy_from_slice(&frame.payload);
+        writer
+            .write_all(&stack_buf[..total])
+            .await
+            .map_err(|e| format!("Write frame failed: {}", e))?;
+    } else {
+        writer
+            .write_all(&header)
+            .await
+            .map_err(|e| format!("Write frame header failed: {}", e))?;
         writer
             .write_all(&frame.payload)
             .await
@@ -834,6 +850,8 @@ pub enum ServerMessage {
         quality: u8,
         #[serde(default = "default_fps")]
         fps: u8,
+        #[serde(default)]
+        max_width: Option<u16>,
     },
     DesktopUpdate {
         session_id: u32,
@@ -845,6 +863,8 @@ pub enum ServerMessage {
         quality: Option<u8>,
         #[serde(default)]
         fps: Option<u8>,
+        #[serde(default)]
+        max_width: Option<u16>,
     },
     DesktopRequestKeyframe {
         session_id: u32,

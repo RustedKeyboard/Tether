@@ -238,6 +238,7 @@ pub async fn handle_ws_upgrade<S>(
 
     loop {
         tokio::select! {
+            biased;
             // Immediately drop live remote control WebSockets when the user signs out or revokes this session.
             changed = revoked_rx.changed() => {
                 if changed.is_err() || *revoked_rx.borrow() {
@@ -251,36 +252,7 @@ pub async fn handle_ws_upgrade<S>(
                     break;
                 }
             }
-            // Agent -> Browser
-            maybe_from_agent = attachment.from_agent_rx.recv() => {
-                match maybe_from_agent {
-                    Some(frame) => {
-                        let send_res = match frame.frame_type {
-                            FrameType::ControlJson => {
-                                let text = String::from_utf8_lossy(&frame.payload).into_owned();
-                                ws_tx.send(Message::Text(text.into())).await
-                            }
-                            FrameType::DesktopFrame | FrameType::TerminalData | FrameType::FileChunk => {
-                                ws_tx.send(Message::Binary(frame.to_ws_binary().into())).await
-                            }
-                            FrameType::Thumbnail | FrameType::UpdateChunk => Ok(()),
-                        };
-                        if send_res.is_err() {
-                            break;
-                        }
-                    }
-                    None => {
-                        let _ = ws_tx.send(Message::Text(
-                            serde_json::json!({
-                                "type": "agent_disconnected",
-                                "message": "Agent disconnected or session was replaced/revoked"
-                            }).to_string().into()
-                        )).await;
-                        break;
-                    }
-                }
-            }
-            // Browser -> Agent
+            // Browser -> Agent (prioritized so mouse/keyboard input is never starved by inbound video)
             maybe_ws = ws_rx.next() => {
                 match maybe_ws {
                     Some(Ok(Message::Text(text))) => {
@@ -474,6 +446,46 @@ pub async fn handle_ws_upgrade<S>(
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
                     _ => {}
+                }
+            }
+            // Agent -> Browser (High-priority Control / Terminal / File Transfer)
+            maybe_ctrl = attachment.from_agent_ctrl_rx.recv() => {
+                match maybe_ctrl {
+                    Some(frame) => {
+                        let send_res = match frame.frame_type {
+                            FrameType::ControlJson => {
+                                let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                                ws_tx.send(Message::Text(text.into())).await
+                            }
+                            FrameType::DesktopFrame | FrameType::TerminalData | FrameType::FileChunk => {
+                                ws_tx.send(Message::Binary(frame.to_ws_binary().into())).await
+                            }
+                            FrameType::Thumbnail | FrameType::UpdateChunk => Ok(()),
+                        };
+                        if send_res.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = ws_tx.send(Message::Text(
+                            serde_json::json!({
+                                "type": "agent_disconnected",
+                                "message": "Agent disconnected or session was replaced/revoked"
+                            }).to_string().into()
+                        )).await;
+                        break;
+                    }
+                }
+            }
+            // Agent -> Browser (Low-latency Desktop Video channel)
+            maybe_video = attachment.from_agent_video_rx.recv() => {
+                match maybe_video {
+                    Some(frame) => {
+                        if ws_tx.send(Message::Binary(frame.to_ws_binary().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
                 }
             }
         }

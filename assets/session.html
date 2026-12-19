@@ -56,10 +56,14 @@ html,body{height:100%;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Ro
 
 /* Remote Desktop Canvas Area */
 .canvas-stage{flex:1;background:#050814;display:flex;align-items:center;justify-content:center;overflow:auto;position:relative;padding:8px}
-#desktop-canvas{background:#000;box-shadow:0 0 24px rgba(0,0,0,0.6);outline:none;cursor:crosshair;touch-action:none}
+#desktop-canvas{background:#000;box-shadow:0 0 24px rgba(0,0,0,0.6);outline:none;cursor:default;touch-action:none}
 #desktop-canvas.fit{max-width:100%;max-height:100%;object-fit:contain}
-.desktop-overlay{position:absolute;color:#94a3b8;font-size:15px;pointer-events:none;text-align:center;padding:0 16px}
-.rd-touch-cursor{display:none;position:absolute;width:18px;height:18px;margin-left:-9px;margin-top:-9px;border-radius:50%;border:2px solid var(--accent);background:rgba(78,204,196,0.22);box-shadow:0 0 8px rgba(0,0,0,0.75);pointer-events:none;z-index:5}
+.desktop-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:rgba(5,8,20,0.58);color:#e2e8f0;font-size:15px;pointer-events:auto;cursor:pointer;text-align:center;padding:16px;z-index:4;transition:background 0.15s}
+.desktop-overlay:hover{background:rgba(5,8,20,0.44)}
+.desktop-start-cta{padding:11px 22px;font-size:15px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,0.45)}
+.desktop-overlay-sub{font-size:13px;color:#94a3b8}
+.rd-touch-cursor{display:none;position:absolute;width:22px;height:22px;margin-left:-2px;margin-top:-2px;pointer-events:none;z-index:5;filter:drop-shadow(0 1px 2px rgba(0,0,0,0.85))}
+.rd-touch-cursor svg{display:block;width:100%;height:100%}
 .rd-touch-cursor.visible{display:block}
 .mobile-keys-bar{display:none;align-items:center;gap:6px;padding:6px 10px;background:var(--surface);border-bottom:1px solid var(--border);overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;flex-shrink:0}
 .mobile-keys-bar::-webkit-scrollbar{display:none}
@@ -237,9 +241,17 @@ table.fm-table tbody td:last-child{border-top-right-radius:8px;border-bottom-rig
                 </label>
                 <label>FPS:
                     <select id="rd-fps" class="select" onchange="updateDesktopSettings()">
-                        <option value="10">10</option>
-                        <option value="15" selected>15</option>
+                        <option value="15">15</option>
                         <option value="24">24</option>
+                        <option value="30" selected>30</option>
+                        <option value="60">60</option>
+                    </select>
+                </label>
+                <label>Scale:
+                    <select id="rd-scale" class="select" onchange="updateDesktopSettings()">
+                        <option value="1280">720p (Fast)</option>
+                        <option value="1920" selected>1080p (Auto)</option>
+                        <option value="0">Native</option>
                     </select>
                 </label>
                 <label><input id="rd-input-enabled" type="checkbox" checked> Control Input</label>
@@ -288,8 +300,15 @@ table.fm-table tbody td:last-child{border-top-right-radius:8px;border-bottom-rig
             </div>
             <input id="rd-mobile-kbd" class="sr-kbd-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Mobile remote keyboard input">
             <div class="canvas-stage" id="canvas-stage">
-                <div class="desktop-overlay" id="desktop-overlay">Click <strong>Start</strong> to stream remote desktop (click canvas or tap to control).</div>
-                <div id="rd-touch-cursor" class="rd-touch-cursor"></div>
+                <div class="desktop-overlay" id="desktop-overlay" role="button" tabindex="0" onclick="startDesktop()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();startDesktop();}">
+                    <button type="button" class="btn desktop-start-cta" id="desktop-overlay-btn">Start Remote Control</button>
+                    <div class="desktop-overlay-sub" id="desktop-overlay-sub">Click anywhere here to stream &amp; control the remote desktop.</div>
+                </div>
+                <div id="rd-touch-cursor" class="rd-touch-cursor" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M4 2 L4 19 L8.5 14.8 L11.7 21.5 L14.4 20.2 L11.2 13.6 L17.5 13.6 Z" fill="#ffffff" stroke="#000000" stroke-width="1.6" stroke-linejoin="round"/>
+                    </svg>
+                </div>
                 <canvas id="desktop-canvas" class="fit" tabindex="0" width="1280" height="720"></canvas>
             </div>
         </div>
@@ -476,14 +495,39 @@ let currentMode = 'desktop';
 // Desktop state
 let desktopSessionId = 0;
 let desktopRunning = false;
+let pendingAutoStartDesktop = false;
 let desktopFit = true;
 let frameCount = 0;
 let bytesThisSec = 0;
 let lastHudTick = performance.now();
 let lastMouseMoveMs = 0;
+let desktopCanvasEl = null;
+let desktopCtx = null;
 let videoDecoder = null;
 let videoDecoderCodec = '';
 let videoDecoderWaitingKey = true;
+let lastKeyframeReqMs = 0;
+let jpegDecodeInFlight = false;
+let jpegPendingFullFrame = null;
+let jpegPendingSessionId = 0;
+
+function getDesktopCanvasAndCtx() {
+    if (!desktopCanvasEl) {
+        desktopCanvasEl = document.getElementById('desktop-canvas');
+        if (desktopCanvasEl) {
+            desktopCtx = desktopCanvasEl.getContext('2d', { alpha: false, desynchronized: true })
+                || desktopCanvasEl.getContext('2d');
+        }
+    }
+    return { canvas: desktopCanvasEl, ctx: desktopCtx };
+}
+
+function requestDesktopKeyframeThrottled() {
+    const now = performance.now();
+    if (now - lastKeyframeReqMs < 350) return;
+    lastKeyframeReqMs = now;
+    sendControl({ type: 'desktop_request_keyframe', session_id: desktopSessionId });
+}
 
 // File manager state
 let fsReqSeq = 1;
@@ -810,6 +854,15 @@ function handleControlMessage(msg) {
             } else if (perms.has('terminal')) {
                 switchMode('terminal');
             }
+            if (pendingAutoStartDesktop) {
+                pendingAutoStartDesktop = false;
+                if (perms.has('desktop') && !desktopRunning) {
+                    startDesktop();
+                } else {
+                    const obtn = document.getElementById('desktop-overlay-btn');
+                    if (obtn) obtn.textContent = 'Start Remote Control';
+                }
+            }
             break;
         }
         case 'error':
@@ -1021,6 +1074,13 @@ function handleBinaryMessage(buf) {
 
 // ---------- Remote Desktop ----------
 function startDesktop() {
+    if (desktopRunning) return;
+    if (!sessionInfo) {
+        pendingAutoStartDesktop = true;
+        const obtn = document.getElementById('desktop-overlay-btn');
+        if (obtn) obtn.textContent = 'Connecting...';
+        return;
+    }
     if (!perms.has('desktop')) {
         showBanner('err', 'This Key Group does not have desktop permission.');
         return;
@@ -1040,6 +1100,7 @@ function startDesktop() {
     document.getElementById('desktop-overlay').style.display = 'none';
     document.getElementById('rd-start-btn').disabled = true;
     document.getElementById('rd-stop-btn').disabled = false;
+    document.getElementById('rd-hud').textContent = 'Starting...';
 
     sendControl({
         type: 'desktop_start',
@@ -1047,11 +1108,15 @@ function startDesktop() {
         monitor_index: parseInt(document.getElementById('rd-monitor').value || '0', 10) || 0,
         codec: codec,
         quality: parseInt(document.getElementById('rd-quality').value, 10) || 70,
-        fps: parseInt(document.getElementById('rd-fps').value, 10) || 15
+        fps: parseInt(document.getElementById('rd-fps').value, 10) || 30,
+        max_width: parseInt(document.getElementById('rd-scale').value || '1920', 10) || 0
     });
+    const canvas = document.getElementById('desktop-canvas');
+    if (canvas) canvas.focus();
 }
 
 function stopDesktop() {
+    pendingAutoStartDesktop = false;
     if (!desktopRunning) return;
     releaseHeldCanvasKeys();
     sendControl({ type: 'desktop_stop', session_id: desktopSessionId });
@@ -1060,6 +1125,10 @@ function stopDesktop() {
     document.getElementById('rd-start-btn').disabled = false;
     document.getElementById('rd-stop-btn').disabled = true;
     document.getElementById('rd-hud').textContent = 'Stopped';
+    const overlay = document.getElementById('desktop-overlay');
+    if (overlay) overlay.style.display = 'flex';
+    const obtn = document.getElementById('desktop-overlay-btn');
+    if (obtn) obtn.textContent = 'Start Remote Control';
 }
 
 function onCodecChanged() {
@@ -1086,7 +1155,8 @@ function updateDesktopSettings() {
         monitor_index: parseInt(document.getElementById('rd-monitor').value || '0', 10) || 0,
         codec: document.getElementById('rd-codec').value,
         quality: parseInt(document.getElementById('rd-quality').value, 10) || 70,
-        fps: parseInt(document.getElementById('rd-fps').value, 10) || 15
+        fps: parseInt(document.getElementById('rd-fps').value, 10) || 30,
+        max_width: parseInt(document.getElementById('rd-scale').value || '1920', 10) || 0
     });
 }
 
@@ -1113,6 +1183,9 @@ function resetVideoDecoder() {
     }
     videoDecoderCodec = '';
     videoDecoderWaitingKey = true;
+    jpegDecodeInFlight = false;
+    jpegPendingFullFrame = null;
+    jpegPendingSessionId = 0;
 }
 
 function extractAvcCodecFromAnnexB(bytes) {
@@ -1138,6 +1211,60 @@ function extractAvcCodecFromAnnexB(bytes) {
     return 'avc1.42E01F';
 }
 
+function decodeAndPaintJpegTiles(sid, payload, isFull) {
+    if (payload.length < 12) return;
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const tileCount = view.getUint16(10, false);
+    const { ctx } = getDesktopCanvasAndCtx();
+    if (!ctx || tileCount === 0) return;
+
+    const jobs = [];
+    let off = 12;
+    for (let i = 0; i < tileCount; i++) {
+        if (off + 12 > payload.length) break;
+        const tx = view.getUint16(off, false);
+        const ty = view.getUint16(off + 2, false);
+        const jpegLen = view.getUint32(off + 8, false);
+        off += 12;
+        if (off + jpegLen > payload.length) break;
+        const tileView = payload.subarray(off, off + jpegLen);
+        off += jpegLen;
+        jobs.push(
+            createImageBitmap(new Blob([tileView], { type: 'image/jpeg' }))
+                .then(bmp => ({ bmp, tx, ty }))
+                .catch(() => null)
+        );
+    }
+    if (jobs.length === 0) return;
+
+    if (isFull) {
+        jpegDecodeInFlight = true;
+    }
+    Promise.all(jobs).then(results => {
+        if (sid === desktopSessionId) {
+            for (let i = 0; i < results.length; i++) {
+                const r = results[i];
+                if (r && r.bmp) {
+                    ctx.drawImage(r.bmp, r.tx, r.ty);
+                    r.bmp.close();
+                }
+            }
+        } else {
+            for (let i = 0; i < results.length; i++) {
+                if (results[i] && results[i].bmp) results[i].bmp.close();
+            }
+        }
+        if (isFull) {
+            jpegDecodeInFlight = false;
+            if (jpegPendingFullFrame && jpegPendingSessionId === desktopSessionId) {
+                const nextPayload = jpegPendingFullFrame;
+                jpegPendingFullFrame = null;
+                decodeAndPaintJpegTiles(jpegPendingSessionId, nextPayload, true);
+            }
+        }
+    });
+}
+
 function handleDesktopBinaryFrame(payload) {
     if (payload.length < 10) return;
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -1152,45 +1279,36 @@ function handleDesktopBinaryFrame(payload) {
     const width = view.getUint16(6, false);
     const height = view.getUint16(8, false);
 
-    const canvas = document.getElementById('desktop-canvas');
+    const { canvas, ctx } = getDesktopCanvasAndCtx();
+    if (!canvas || !ctx) return;
     if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
     }
-    const ctx = canvas.getContext('2d');
 
     frameCount += 1;
     bytesThisSec += payload.length;
     const now = performance.now();
-    if (now - lastHudTick >= 1000) {
-        const kbps = (bytesThisSec / 1024).toFixed(1);
+    const hudElapsed = now - lastHudTick;
+    if (hudElapsed >= 1000) {
+        const fpsVal = Math.round((frameCount * 1000) / hudElapsed);
+        const kbps = ((bytesThisSec * 1000) / (hudElapsed * 1024)).toFixed(1);
         const label = codec === CODEC_H264 ? 'H.264' : 'JPEG Tiles';
-        document.getElementById('rd-hud').textContent = `${width}x${height} | ${label} | ${frameCount} fps | ${kbps} KB/s`;
+        document.getElementById('rd-hud').textContent = `${width}x${height} | ${label} | ${fpsVal} fps | ${kbps} KB/s`;
         frameCount = 0;
         bytesThisSec = 0;
         lastHudTick = now;
     }
 
     if (codec === CODEC_JPEG_TILES) {
-        if (payload.length < 12) return;
-        const tileCount = view.getUint16(10, false);
-        let off = 12;
-        for (let i = 0; i < tileCount; i++) {
-            if (off + 12 > payload.length) break;
-            const tx = view.getUint16(off, false);
-            const ty = view.getUint16(off + 2, false);
-            const jpegLen = view.getUint32(off + 8, false);
-            off += 12;
-            if (off + jpegLen > payload.length) break;
-            const tileBytes = payload.slice(off, off + jpegLen);
-            off += jpegLen;
-            createImageBitmap(new Blob([tileBytes], { type: 'image/jpeg' }))
-                .then(bmp => {
-                    ctx.drawImage(bmp, tx, ty);
-                    bmp.close();
-                })
-                .catch(() => {});
+        const isFull = (flags & 1) !== 0;
+        if (isFull && jpegDecodeInFlight) {
+            // Coalesce back-to-back full frames so slow image decoders never build up lag.
+            jpegPendingFullFrame = payload;
+            jpegPendingSessionId = sid;
+            return;
         }
+        decodeAndPaintJpegTiles(sid, payload, isFull);
     } else if (codec === CODEC_H264) {
         const isKey = (flags & 1) !== 0;
         const nalBytes = payload.subarray(10);
@@ -1206,24 +1324,33 @@ function handleDesktopBinaryFrame(payload) {
                 videoDecoderCodec = codecStr;
                 videoDecoder = new VideoDecoder({
                     output: (frame) => {
-                        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-                        frame.close();
+                        try {
+                            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                        } finally {
+                            frame.close();
+                        }
                     },
                     error: () => {
                         resetVideoDecoder();
-                        sendControl({ type: 'desktop_request_keyframe', session_id: desktopSessionId });
+                        requestDesktopKeyframeThrottled();
                     }
                 });
                 videoDecoder.configure({
                     codec: codecStr,
                     codedWidth: width,
                     codedHeight: height,
+                    hardwareAcceleration: 'prefer-hardware',
                     optimizeForLatency: true
                 });
             }
             videoDecoderWaitingKey = false;
         }
         if (!videoDecoder || videoDecoderWaitingKey || videoDecoder.state !== 'configured') {
+            return;
+        }
+        if (!isKey && videoDecoder.decodeQueueSize > 3) {
+            videoDecoderWaitingKey = true;
+            requestDesktopKeyframeThrottled();
             return;
         }
         try {
@@ -1235,7 +1362,7 @@ function handleDesktopBinaryFrame(payload) {
             videoDecoder.decode(chunk);
         } catch (_) {
             resetVideoDecoder();
-            sendControl({ type: 'desktop_request_keyframe', session_id: desktopSessionId });
+            requestDesktopKeyframeThrottled();
         }
     }
 }

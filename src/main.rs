@@ -7921,6 +7921,7 @@ mod tests {
             codec: DesktopCodec::JpegTiles,
             quality: 70,
             fps: 10,
+            max_width: None,
         })
         .unwrap();
         ws.send(WsMessage::Text(desk_req.into())).await.unwrap();
@@ -9888,6 +9889,7 @@ mod tests {
             codec: DesktopCodec::JpegTiles,
             quality: 75,
             fps: 10,
+            max_width: None,
         })
         .unwrap();
         ws.send(WsMessage::Text(start_desk.into())).await.unwrap();
