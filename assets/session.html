@@ -820,10 +820,17 @@ function handleControlMessage(msg) {
             break;
         case 'desktop_monitors': {
             const sel = document.getElementById('rd-monitor');
-            sel.innerHTML = (msg.monitors || []).map(m =>
-                `<option value="${m.index}">${escapeHtml(m.name)} (${m.width}x${m.height})${m.is_primary ? ' *' : ''}</option>`
-            ).join('');
-            sel.value = String(msg.active_monitor || 0);
+            const opts = (msg.monitors || []).map(m => {
+                const opt = document.createElement('option');
+                const idx = Number.isFinite(Number(m.index)) ? String(Math.trunc(Number(m.index))) : '0';
+                const w = Number.isFinite(Number(m.width)) ? Math.trunc(Number(m.width)) : 0;
+                const h = Number.isFinite(Number(m.height)) ? Math.trunc(Number(m.height)) : 0;
+                opt.value = idx;
+                opt.textContent = `${String(m.name || 'Monitor')} (${w}x${h})${m.is_primary ? ' *' : ''}`;
+                return opt;
+            });
+            sel.replaceChildren(...opts);
+            sel.value = String(Number.isFinite(Number(msg.active_monitor)) ? Math.trunc(Number(msg.active_monitor)) : 0);
             break;
         }
         case 'desktop_error':

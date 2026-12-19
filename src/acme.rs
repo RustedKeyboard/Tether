@@ -867,11 +867,26 @@ struct ProvisionContext<'a> {
     http_redirect_port: Option<u16>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcmeChallengeMethod {
+    TlsAlpn01,
+    Http01,
+}
+
+impl AcmeChallengeMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            AcmeChallengeMethod::TlsAlpn01 => "tls-alpn-01",
+            AcmeChallengeMethod::Http01 => "http-01",
+        }
+    }
+}
+
 async fn provision_acme_cert_once(
     ctx: &ProvisionContext<'_>,
     challenges: &Arc<AcmeChallengeStore>,
     tls: &Arc<ReloadableWebTls>,
-) -> Result<String, String> {
+) -> Result<AcmeChallengeMethod, String> {
     let (order_payload, is_ip) = build_new_order_payload(ctx.target)?;
     let dir_url = if ctx.staging {
         LETS_ENCRYPT_STAGING_DIR
@@ -966,9 +981,9 @@ async fn provision_acme_cert_once(
 
     // 5. Complete authorizations using TLS-ALPN-01 (when listening on 443) or HTTP-01 (port 80)
     let mut used_method = if ctx.https_port == 443 {
-        "tls-alpn-01".to_string()
+        AcmeChallengeMethod::TlsAlpn01
     } else {
-        "http-01".to_string()
+        AcmeChallengeMethod::Http01
     };
 
     if let Some(authzs) = order_json["authorizations"].as_array() {
@@ -997,10 +1012,10 @@ async fn provision_acme_cert_once(
             let use_tls_alpn = ctx.https_port == 443 && tls_alpn_chal.is_some();
 
             let (chosen_type, chosen_chal, temp_http_handle) = if use_tls_alpn {
-                used_method = "tls-alpn-01".to_string();
+                used_method = AcmeChallengeMethod::TlsAlpn01;
                 ("tls-alpn-01", tls_alpn_chal.unwrap(), None)
             } else if let Some(hc) = http_chal {
-                used_method = "http-01".to_string();
+                used_method = AcmeChallengeMethod::Http01;
                 // If `--http-redirect-port` already binds this HTTP port and shares `challenges`,
                 // reuse it; otherwise bind an on-demand HTTP-01 listener just for validation.
                 let handle = if ctx.http_redirect_port == Some(ctx.http_port) {
@@ -1578,7 +1593,8 @@ impl AcmeManager {
         };
 
         match provision_acme_cert_once(&ctx, &self.challenges, &self.tls).await {
-            Ok(method) => {
+            Ok(method_kind) => {
+                let method = method_kind.as_str();
                 // Persist `last_target` so reboots immediately know which target `acme_cert.pem` matches.
                 {
                     let mut g = self.config.write().unwrap();
@@ -1591,7 +1607,7 @@ impl AcmeManager {
                     st.state = "active".to_string();
                     st.active_target = Some(target.clone());
                     st.target_kind = Some(target_kind.clone());
-                    st.challenge_method = Some(method.clone());
+                    st.challenge_method = Some(method.to_string());
                     st.last_success_epoch = now;
                     st.last_error = None;
                     st.detail = format!(

@@ -100,12 +100,55 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 </div>
 
 <script>
+const ALLOWED_NEXT_ROUTES = new Map([
+    ['/', '/'],
+    ['/index.html', '/'],
+    ['/dashboard', '/'],
+    ['/dashboard.html', '/'],
+    ['/devices', '/devices'],
+    ['/devices.html', '/devices'],
+    ['/settings', '/settings'],
+    ['/settings.html', '/settings'],
+    ['/info', '/info'],
+    ['/info.html', '/info'],
+    ['/session', '/session'],
+    ['/session.html', '/session'],
+    ['/terminal', '/terminal'],
+    ['/terminal.html', '/terminal'],
+]);
+
 function safeNextUrl() {
-    const raw = new URLSearchParams(window.location.search).get('next') || '/';
-    if (raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/login.html')) {
-        return raw;
+    const raw = new URLSearchParams(window.location.search).get('next');
+    if (!raw || typeof raw !== 'string' || raw.includes('\\') || raw.startsWith('//')) {
+        return '/';
     }
-    return '/';
+    try {
+        const parsed = new URL(raw, window.location.origin);
+        if (parsed.origin !== window.location.origin) {
+            return '/';
+        }
+        const canonicalPath = ALLOWED_NEXT_ROUTES.get(parsed.pathname);
+        if (!canonicalPath) {
+            return '/';
+        }
+        // Only carry validated safe query params for session/terminal pages.
+        if (canonicalPath === '/session' || canonicalPath === '/terminal') {
+            const safeParams = new URLSearchParams();
+            const key = parsed.searchParams.get('key');
+            if (key && /^[A-Za-z0-9_-]{1,64}$/.test(key)) {
+                safeParams.set('key', key);
+            }
+            const tab = parsed.searchParams.get('tab');
+            if (tab && /^(desktop|files|terminal|system)$/.test(tab)) {
+                safeParams.set('tab', tab);
+            }
+            const qs = safeParams.toString();
+            return qs ? (canonicalPath + '?' + qs) : canonicalPath;
+        }
+        return canonicalPath;
+    } catch (_) {
+        return '/';
+    }
 }
 
 function showMsg(kind, text) {

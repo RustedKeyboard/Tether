@@ -1,7 +1,7 @@
 use crate::crypto::{set_private_dir_permissions, set_private_file_permissions};
 use argon2::Argon2;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::{generate as rand_generate, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -109,12 +109,12 @@ pub fn create_encrypted_backup(
         .map_err(|e| format!("Failed to serialize backup payload: {}", e))?;
 
     let rng = SystemRandom::new();
-    let mut salt = [0u8; 16];
-    let mut nonce_bytes = [0u8; 12];
-    rng.fill(&mut salt)
-        .map_err(|_| "CSPRNG failure generating backup salt".to_string())?;
-    rng.fill(&mut nonce_bytes)
-        .map_err(|_| "CSPRNG failure generating backup nonce".to_string())?;
+    let salt: [u8; 16] = rand_generate(&rng)
+        .map_err(|_| "CSPRNG failure generating backup salt".to_string())?
+        .expose();
+    let nonce_bytes: [u8; 12] = rand_generate(&rng)
+        .map_err(|_| "CSPRNG failure generating backup nonce".to_string())?
+        .expose();
 
     let key = derive_backup_key(passphrase, &salt)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key)
