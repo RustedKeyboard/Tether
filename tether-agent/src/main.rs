@@ -8,6 +8,8 @@ mod system_ops;
 mod telemetry;
 mod terminal;
 mod updater;
+#[cfg(all(feature = "desktop", windows))]
+mod win_h264;
 #[cfg(windows)]
 mod win_service;
 
